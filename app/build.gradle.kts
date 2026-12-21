@@ -12,8 +12,8 @@ android {
         applicationId = "com.abhishek.pdfiumpro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "2.2-logo"
+        versionCode = 5
+        versionName = "3.0-pro"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -26,9 +26,30 @@ android {
         }
     }
 
+    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val ksFile = if (!ksPath.isNullOrBlank()) file(ksPath) else null
+    val hasFixedKs = ksFile != null && ksFile.exists()
+
+    signingConfigs {
+        if (hasFixedKs) {
+            create("fixedKey") {
+                storeFile = ksFile
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASS") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ANDROID_KEY_PASS") ?: ""
+            }
+        }
+    }
+
     buildTypes {
-        debug { isMinifyEnabled = false }
-        release { isMinifyEnabled = false }
+        debug {
+            isMinifyEnabled = false
+            if (hasFixedKs) signingConfig = signingConfigs.getByName("fixedKey")
+        }
+        release {
+            isMinifyEnabled = false
+            if (hasFixedKs) signingConfig = signingConfigs.getByName("fixedKey")
+        }
     }
 
     compileOptions {

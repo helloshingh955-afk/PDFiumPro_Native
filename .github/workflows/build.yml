@@ -5,9 +5,14 @@ on:
   push:
     branches: [ main ]
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -22,16 +27,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p pdfium_dl app/src/main/jniLibs/arm64-v8a app/src/main/cpp/pdfium/include
-          URL=$(curl -sSfL https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest \
+          URL=$(curl -sSfL --max-time 60 --retry 3 https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest \
             | jq -r '.assets[] | select(.name | test("android-arm64\\.tgz$")) | .browser_download_url' \
             | head -n1)
-          if [ -z "$URL" ]; then
-            echo "ERROR: android-arm64.tgz not found in latest release"
-            curl -sSfL https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest | jq -r '.assets[].name'
-            exit 1
-          fi
-          echo "Downloading: $URL"
-          curl -sSfL "$URL" -o pdfium_dl/pdfium.tgz
+          test -n "$URL"
+          curl -sSfL --max-time 120 --retry 3 "$URL" -o pdfium_dl/pdfium.tgz
           tar -xzf pdfium_dl/pdfium.tgz -C pdfium_dl
           SO_PATH=$(find pdfium_dl -name "libpdfium.so" | head -n1)
           HDR_PATH=$(find pdfium_dl -name "fpdfview.h" | head -n1)
@@ -48,24 +48,55 @@ jobs:
           if [ ! -x "$SDKMGR" ]; then
             SDKMGR=$(find "$SDK" -name sdkmanager -type f | head -n1)
           fi
-          yes | "$SDKMGR" --licenses > /dev/null || true
-          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;26.3.11579264"
+          timeout 60 bash -c "yes | '$SDKMGR' --licenses > /dev/null 2>&1" || true
+          MISSING=""
+          [ ! -d "$SDK/platforms/android-34" ] && MISSING="$MISSING platforms;android-34"
+          [ ! -d "$SDK/build-tools/34.0.0" ] && MISSING="$MISSING build-tools;34.0.0"
+          [ ! -d "$SDK/cmake/3.22.1" ] && MISSING="$MISSING cmake;3.22.1"
+          [ ! -d "$SDK/ndk/26.3.11579264" ] && MISSING="$MISSING ndk;26.3.11579264"
+          if [ -n "$MISSING" ]; then
+            timeout 300 "$SDKMGR" $MISSING
+          else
+            echo "All SDK/NDK/CMake packages already present"
+          fi
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+          cache-disabled: true
 
       - name: Generate Android Launcher Icons
         run: |
           set -euo pipefail
-          test -f app_logo.png
-          python3 -m venv /tmp/iconvenv
-          /tmp/iconvenv/bin/pip install --quiet pillow
-          /tmp/iconvenv/bin/python generate_icons.py
-          ls -la app/src/main/res/mipmap-xxxhdpi/
+          if [ -f app_logo.png ] && [ -f generate_icons.py ]; then
+            python3 -m venv /tmp/iconvenv
+            /tmp/iconvenv/bin/pip install --quiet pillow
+            /tmp/iconvenv/bin/python generate_icons.py
+          else
+            echo "Skipping icon generation (app_logo.png missing)"
+          fi
+
+      - name: Setup Fixed Signing Keystore (optional)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > /tmp/pdfiumpro.jks
+            echo "ANDROID_KEYSTORE_PATH=/tmp/pdfiumpro.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASS=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASS=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Fixed keystore loaded"
+          else
+            echo "Keystore secrets not set — using default debug key"
+          fi
 
       - name: Build Debug APK
+        timeout-minutes: 8
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK Artifact

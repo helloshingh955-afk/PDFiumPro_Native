@@ -25,4 +25,6 @@ object PdfiumBridge {
     ): Boolean
     external fun nativeReopenDoc(handle: Long)
     external fun nativeGetReopenCount(handle: Long): Int
+    external fun nativeSearchPage(handle: Long, pageIndex: Int, query: String, maxHits: Int): Array<String>?
+    external fun nativeGetOutline(handle: Long): Array<String>?
 }

@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -35,6 +37,7 @@ class TiledPdfView(context: Context) : View(context) {
 
     var onPageChanged: ((Int, Int) -> Unit)? = null
     var onEditTextSticker: ((StickerItem) -> Unit)? = null
+    var onHistoryChanged: (() -> Unit)? = null
 
     var currentTool = AnnotationStore.TOOL_MOVE
     var inkColor = Color.BLACK
@@ -53,14 +56,31 @@ class TiledPdfView(context: Context) : View(context) {
     private var rainbowDistPx = 0f
     private val tenCmPx: Float
 
+    private var readingMode = 0 // 0=Normal, 1=Sepia, 2=Dark
+    private val sepiaFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+        0.95f, 0.04f, 0f, 0f, 4f,
+        0.02f, 0.89f, 0f, 0f, 2f,
+        0f, 0.03f, 0.76f, 0f, 0f,
+        0f, 0f, 0f, 1f, 0f
+    )))
+    private val darkFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+        -0.90f, 0f, 0f, 0f, 240f,
+        0f, -0.90f, 0f, 0f, 242f,
+        0f, 0f, -0.88f, 0f, 248f,
+        0f, 0f, 0f, 1f, 0f
+    )))
+
     private val zoomLevels = floatArrayOf(1.0f, 1.5f, 2.25f, 3.5f, 5.0f)
     private val pool = TileCachePool()
     private val pad = 8f
     private val pageGap = 20f
 
+    private val docLifetimeLock = Any()
     @Volatile private var docHandle = 0L
     @Volatile private var openGen = 0
+    @Volatile private var pdfPageCount = 0
     @Volatile private var pageCount = 0
+    private var docMeta = DocMeta()
     private var currentPdfName = ""
     private var currentAnnoFile: File? = null
     private var currentStkFile: File? = null
@@ -86,21 +106,40 @@ class TiledPdfView(context: Context) : View(context) {
     @Volatile private var hostActive = true
     private var isCapturingCrop = false
     private var dirty = false
+    private var scrollDirty = false
     private val appStartMs = System.currentTimeMillis()
 
     private val pageStrokes = HashMap<Int, ArrayList<Stroke>>()
     private val pageStickers = HashMap<Int, ArrayList<StickerItem>>()
-    private val undoStack = ArrayList<Int>()
+    private val undoStack = ArrayList<UndoOp>()
+    private val redoStack = ArrayList<UndoOp>()
     private val failedImages = HashSet<String>()
-    private val retiredStickers = ArrayList<Pair<Bitmap, Long>>()
+    private val retiredBitmaps = ArrayList<Pair<Bitmap, Long>>()
+
+    // 3-slot LRU stroke bake pool (max ~15-18MB total)
+    private class BakedLayer(val bmp: Bitmap, val strokeCount: Int, var lastFrame: Long)
+    private val bakedPages = LinkedHashMap<Int, BakedLayer>(4, 0.75f, true)
+    private val maxBakedPages = 3
+
+    private var searchHits: List<SearchHit> = emptyList()
+    private var activeSearchIdx = -1
 
     private var selectedSticker: StickerItem? = null
     private var selectedStickerPage = -1
-    private var dragMode = 0 // 1=move, 2=w, 3=h, 4=wh
+    private var dragMode = 0
     private var tapMoved = 0f
 
     private var activeStroke: Stroke? = null
     private var activeStrokePage = -1
+    private var activeBeforeSnap: ArrayList<Stroke>? = null
+    private var eraserSnap: ArrayList<Stroke>? = null
+    private var eraserSnapPage = -1
+    private var eraserChanged = false
+
+    private var hoverActive = false
+    private var hoverX = 0f
+    private var hoverY = 0f
+
     private var smoothX = 0f
     private var smoothY = 0f
     private var lastX = 0f
@@ -122,13 +161,19 @@ class TiledPdfView(context: Context) : View(context) {
     private var workerThread: Thread? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val scrollSaveTask = Runnable {
+        if (!destroyed && scrollDirty && pageCount > 0) {
+            scrollDirty = false
+            saveNow(async = true)
+        }
+    }
     private val maintTask = object : Runnable {
         override fun run() {
             if (destroyed || !hostActive) return
             try {
                 if (dirty) saveNow(async = true)
                 trimOffscreenStickers()
-                flushRetiredStickers(2600L)
+                flushRetiredBitmaps(2600L)
             } catch (_: Throwable) {}
             if (!destroyed && hostActive) uiHandler.postDelayed(this, 6000L)
         }
@@ -142,9 +187,7 @@ class TiledPdfView(context: Context) : View(context) {
             val ratio = userScale / old
             scrollX = (scrollX + d.focusX) * ratio - d.focusX
             scrollY = (scrollY + d.focusY) * ratio - d.focusY
-            clampScroll()
-            invalidate()
-            return true
+            clampScroll(); invalidate(); return true
         }
     })
     private var velocityTracker: VelocityTracker? = null
@@ -159,6 +202,7 @@ class TiledPdfView(context: Context) : View(context) {
 
     private val bgPaint = Paint().apply { color = Color.parseColor("#1E293B") }
     private val pagePaint = Paint().apply { color = Color.WHITE }
+    private val pdfBmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
@@ -170,6 +214,9 @@ class TiledPdfView(context: Context) : View(context) {
     private val laserGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
     }
+    private val searchHitPaint = Paint().apply { color = Color.argb(95, 250, 204, 21) }
+    private val searchActivePaint = Paint().apply { color = Color.argb(145, 249, 115, 22) }
+    private val hoverPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f }
     private val stickerTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val selBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#0284C7"); style = Paint.Style.STROKE; strokeWidth = 4f
@@ -198,6 +245,7 @@ class TiledPdfView(context: Context) : View(context) {
     }
     private val srcRect = Rect()
     private val dstRect = RectF()
+    private val ovalRect = RectF()
     private val tmpPath = Path()
 
     init {
@@ -211,58 +259,162 @@ class TiledPdfView(context: Context) : View(context) {
         if (!pdfFile.exists() || pdfFile.length() == 0L) return false
         saveNow(async = false)
         val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-        val handle = PdfiumBridge.nativeOpenFd(pfd.detachFd())
-        if (handle == 0L) return false
-        val count = PdfiumBridge.nativeGetPageCount(handle)
-        if (count <= 0) { PdfiumBridge.nativeClose(handle); return false }
-
-        val pw = FloatArray(count)
-        val ph = FloatArray(count)
-        val tmp = FloatArray(2)
-        for (i in 0 until count) {
-            if (PdfiumBridge.nativeGetPageSize(handle, i, tmp)) { pw[i] = tmp[0]; ph[i] = tmp[1] }
-            else { pw[i] = 595f; ph[i] = 842f }
-        }
+        val newHandle = PdfiumBridge.nativeOpenFd(pfd.detachFd())
+        if (newHandle == 0L) return false
+        val pCount = PdfiumBridge.nativeGetPageCount(newHandle)
+        if (pCount <= 0) { PdfiumBridge.nativeClose(newHandle); return false }
 
         val stkFile = File(annoFile.absolutePath + ".stk")
         val newStrokes = HashMap<Int, ArrayList<Stroke>>()
         val newStickers = HashMap<Int, ArrayList<StickerItem>>()
-        val savedPage = AnnotationStore.loadStrokes(annoFile, newStrokes).coerceIn(1, count)
+        val loadedMeta = AnnotationStore.loadStrokesV2(annoFile, newStrokes)
         AnnotationStore.loadStickers(stkFile, newStickers)
 
-        val oldHandle = docHandle
-        synchronized(queueLock) {
-            openGen++; pendingThumbs.clear(); pendingTiles.clear()
-            docHandle = handle; pageCount = count; pagePtsW = pw; pagePtsH = ph
+        val total = pCount + loadedMeta.extraBlankPages
+        val pw = FloatArray(total); val ph = FloatArray(total); val tmp = FloatArray(2)
+        for (i in 0 until pCount) {
+            if (PdfiumBridge.nativeGetPageSize(newHandle, i, tmp)) { pw[i] = tmp[0]; ph[i] = tmp[1] }
+            else { pw[i] = 595f; ph[i] = 842f }
         }
-        if (oldHandle != 0L) PdfiumBridge.nativeClose(oldHandle)
+        val bW = if (pCount > 0) pw[pCount - 1] else 595f
+        val bH = if (pCount > 0) ph[pCount - 1] else 842f
+        for (i in pCount until total) { pw[i] = bW; ph[i] = bH }
 
+        val oldHandle: Long
+        synchronized(docLifetimeLock) {
+            synchronized(queueLock) {
+                openGen++; pendingThumbs.clear(); pendingTiles.clear()
+                oldHandle = docHandle
+                docHandle = newHandle
+                pdfPageCount = pCount
+                pageCount = total
+                pagePtsW = pw; pagePtsH = ph
+            }
+            if (oldHandle != 0L) PdfiumBridge.nativeClose(oldHandle)
+        }
+
+        docMeta = loadedMeta
         currentPdfName = pdfFile.name
-        currentAnnoFile = annoFile
-        currentStkFile = stkFile
+        currentAnnoFile = annoFile; currentStkFile = stkFile
         pageStrokes.clear(); pageStrokes.putAll(newStrokes)
         pageStickers.clear(); pageStickers.putAll(newStickers)
-        undoStack.clear(); failedImages.clear()
+        undoStack.clear(); redoStack.clear(); failedImages.clear()
+        searchHits = emptyList(); activeSearchIdx = -1
+        clearBakedPages()
         selectedSticker = null; selectedStickerPage = -1
         activeStroke = null; activeStrokePage = -1
-        dirty = false
+        dirty = false; scrollDirty = false
 
+        val savedPage = docMeta.lastPage.coerceIn(1, total)
         pool.invalidateAll()
         userScale = 1.0f; scrollX = 0f; scrollY = 0f
-        pendingJumpPage = savedPage
-        lastLayoutW = 0
-        if (width > 0) {
-            recomputeLayout(keepPage = savedPage)
-            pendingJumpPage = 0
-        }
+        pendingJumpPage = savedPage; lastLayoutW = 0
+        if (width > 0) { recomputeLayout(keepPage = savedPage); pendingJumpPage = 0 }
         lastReportedPage = -1
-        onPageChanged?.invoke(savedPage, count)
+        onPageChanged?.invoke(savedPage, total)
+        onHistoryChanged?.invoke()
         invalidate()
         return true
     }
 
+    fun addBlankPage(style: Int) {
+        if (pdfPageCount == 0) return
+        val keep = getCurrentPage().coerceAtLeast(1)
+        docMeta.extraBlankPages++
+        docMeta.blankStyle = style
+        val newTotal = pdfPageCount + docMeta.extraBlankPages
+        val pw = pagePtsW.copyOf(newTotal); val ph = pagePtsH.copyOf(newTotal)
+        pw[newTotal - 1] = pw[pdfPageCount - 1]; ph[newTotal - 1] = ph[pdfPageCount - 1]
+        pagePtsW = pw; pagePtsH = ph; pageCount = newTotal
+        recomputeLayout(keepPage = keep)
+        jumpToPage(newTotal)
+        dirty = true; saveNow(async = true)
+    }
+
+    fun setReadingMode(mode: Int) {
+        readingMode = mode.coerceIn(0, 2)
+        bgPaint.color = when (readingMode) { 1 -> Color.parseColor("#292524"); 2 -> Color.parseColor("#09090B"); else -> Color.parseColor("#1E293B") }
+        pagePaint.color = when (readingMode) { 1 -> Color.parseColor("#F5EEDC"); 2 -> Color.parseColor("#18181B"); else -> Color.WHITE }
+        pdfBmpPaint.colorFilter = when (readingMode) { 1 -> sepiaFilter; 2 -> darkFilter; else -> null }
+        invalidate()
+    }
+    fun getReadingMode(): Int = readingMode
+
+    fun toggleBookmarkCurrentPage(): Boolean {
+        val idx = getCurrentPage() - 1; if (idx < 0) return false
+        val added = if (docMeta.bookmarks.contains(idx)) { docMeta.bookmarks.remove(idx); false } else { docMeta.bookmarks.add(idx); true }
+        dirty = true; saveNow(async = true); return added
+    }
+    fun isCurrentPageBookmarked(): Boolean = docMeta.bookmarks.contains(getCurrentPage() - 1)
+    fun getBookmarks(): List<Int> = docMeta.bookmarks.sorted()
+
+    fun setSearchHits(hits: List<SearchHit>, activeIdx: Int) {
+        searchHits = hits; activeSearchIdx = activeIdx; invalidate()
+    }
+
+    fun searchPageSafe(pageIdx: Int, query: String, maxHits: Int): List<SearchHit> {
+        synchronized(docLifetimeLock) {
+            val h = docHandle
+            if (h == 0L || pageIdx !in 0 until pdfPageCount) return emptyList()
+            val raw = PdfiumBridge.nativeSearchPage(h, pageIdx, query, maxHits) ?: return emptyList()
+            return raw.mapNotNull { line ->
+                val p = line.split(",")
+                if (p.size == 4) {
+                    val l = p[0].toFloatOrNull(); val t = p[1].toFloatOrNull()
+                    val r = p[2].toFloatOrNull(); val b = p[3].toFloatOrNull()
+                    if (l != null && t != null && r != null && b != null) SearchHit(pageIdx, l, t, r, b) else null
+                } else null
+            }
+        }
+    }
+
+    fun getOutlineSafe(): List<OutlineItem> {
+        synchronized(docLifetimeLock) {
+            val h = docHandle; if (h == 0L) return emptyList()
+            val raw = PdfiumBridge.nativeGetOutline(h) ?: return emptyList()
+            return raw.mapNotNull { line ->
+                val i1 = line.indexOf('|'); if (i1 <= 0) return@mapNotNull null
+                val i2 = line.indexOf('|', i1 + 1); if (i2 <= i1) return@mapNotNull null
+                val d = line.substring(0, i1).toIntOrNull() ?: 0
+                val p = line.substring(i1 + 1, i2).toIntOrNull() ?: -1
+                val title = line.substring(i2 + 1).trim()
+                if (title.isNotEmpty() && p >= 0) OutlineItem(d, p, title) else null
+            }
+        }
+    }
+
+    fun renderPageSafe(pageIdx: Int, fullW: Int, fullH: Int, bmp: Bitmap): Boolean {
+        synchronized(docLifetimeLock) {
+            val h = docHandle
+            if (h == 0L || pageIdx !in 0 until pdfPageCount) return false
+            return PdfiumBridge.nativeRenderTile(h, pageIdx, fullW, fullH, 0, 0, fullW, fullH, bmp)
+        }
+    }
+
+    fun getPagePtsSize(pageIdx: Int): Pair<Float, Float> =
+        if (pageIdx in pagePtsW.indices) pagePtsW[pageIdx] to pagePtsH[pageIdx] else 595f to 842f
+
+    fun getPdfPageCount(): Int = pdfPageCount
+    fun getExtraBlankPages(): Int = docMeta.extraBlankPages
     fun getCurrentPdfName(): String = currentPdfName
     fun getPageCount(): Int = pageCount
+
+    fun getAnnotatedPageIndices(): List<Int> {
+        val set = sortedSetOf<Int>()
+        for ((p, l) in pageStrokes) if (l.any { it.tool != AnnotationStore.TOOL_LASER } && p in 0 until pageCount) set.add(p)
+        for ((p, l) in pageStickers) if (l.isNotEmpty() && p in 0 until pageCount) set.add(p)
+        for (p in pdfPageCount until pageCount) set.add(p)
+        return set.toList()
+    }
+
+    fun buildExportSnapshots(pages: List<Int>): List<PdfExporter.PageSnapshot> = pages.map { p ->
+        val (pw, ph) = getPagePtsSize(p)
+        val strokesCopy = pageStrokes[p]?.filter { it.tool != AnnotationStore.TOOL_LASER } ?: emptyList()
+        val stickersCopy = pageStickers[p]?.map { it.copyDataOnly() } ?: emptyList()
+        PdfExporter.PageSnapshot(p, pw, ph, p >= pdfPageCount, docMeta.blankStyle, strokesCopy, stickersCopy)
+    }
+
+    // PART5B_MARKER
 
     fun getCurrentPage(): Int {
         if (pageCount == 0 || pageTop.isEmpty()) return if (pendingJumpPage > 0) pendingJumpPage else 0
@@ -284,55 +436,76 @@ class TiledPdfView(context: Context) : View(context) {
     }
 
     fun saveNow(async: Boolean) {
-        val af = currentAnnoFile ?: return
-        val sf = currentStkFile ?: return
+        val af = currentAnnoFile ?: return; val sf = currentStkFile ?: return
         if (pageCount == 0) return
-        val annoBytes = AnnotationStore.serializeStrokes(getCurrentPage(), pageStrokes)
+        docMeta.lastPage = getCurrentPage()
+        val annoBytes = AnnotationStore.serializeStrokesV2(docMeta, pageStrokes)
         val stkBytes = AnnotationStore.serializeStickers(pageStickers)
-        dirty = false
+        dirty = false; scrollDirty = false
         if (async) AnnotationStore.saveAsync(af, annoBytes, sf, stkBytes)
         else AnnotationStore.saveSync(af, annoBytes, sf, stkBytes)
     }
 
     fun markTextEdited() { dirty = true; saveNow(async = true); invalidate() }
-    fun clearSelection() {
-        if (selectedSticker != null) { selectedSticker = null; selectedStickerPage = -1; invalidate() }
+    fun clearSelection() { if (selectedSticker != null) { selectedSticker = null; selectedStickerPage = -1; invalidate() } }
+    fun canUndo(): Boolean = undoStack.isNotEmpty()
+    fun canRedo(): Boolean = redoStack.isNotEmpty()
+
+    private fun pushHistory(op: UndoOp) {
+        undoStack.add(op)
+        if (undoStack.size > 80) undoStack.removeAt(0)
+        redoStack.clear()
+        dirty = true
+        onHistoryChanged?.invoke()
     }
+
     fun undo() {
         if (undoStack.isEmpty()) return
-        val pIdx = undoStack.removeAt(undoStack.lastIndex)
-        pageStrokes[pIdx]?.let { if (it.isNotEmpty()) { it.removeAt(it.lastIndex); dirty = true; invalidate() } }
+        val op = undoStack.removeAt(undoStack.lastIndex)
+        pageStrokes[op.pageIdx] = ArrayList(op.before)
+        redoStack.add(op)
+        invalidateBakedPage(op.pageIdx)
+        dirty = true; onHistoryChanged?.invoke(); invalidate()
     }
-    fun clearCurrentPage() {
-        val idx = getCurrentPage() - 1
-        if (idx >= 0) {
-            pageStrokes.remove(idx)
-            pageStickers.remove(idx)
-            if (selectedStickerPage == idx) { selectedSticker = null; selectedStickerPage = -1 }
-            dirty = true; invalidate()
-        }
-    }
-    fun clearCrop() { hasCropBox = false; cropRect.setEmpty(); invalidate() }
-    fun hasValidCrop(): Boolean = hasCropBox && cropRect.width() > 20f && cropRect.height() > 20f
 
+    fun redo() {
+        if (redoStack.isEmpty()) return
+        val op = redoStack.removeAt(redoStack.lastIndex)
+        pageStrokes[op.pageIdx] = ArrayList(op.after)
+        undoStack.add(op)
+        invalidateBakedPage(op.pageIdx)
+        dirty = true; onHistoryChanged?.invoke(); invalidate()
+    }
+
+    fun clearCurrentPage() {
+        val idx = getCurrentPage() - 1; if (idx < 0) return
+        val prev = pageStrokes[idx]
+        if (prev != null && prev.isNotEmpty()) {
+            pushHistory(UndoOp(idx, ArrayList(prev), ArrayList()))
+        }
+        pageStrokes.remove(idx); pageStickers.remove(idx)
+        invalidateBakedPage(idx)
+        if (selectedStickerPage == idx) { selectedSticker = null; selectedStickerPage = -1 }
+        dirty = true; saveNow(async = true); invalidate()
+    }
+
+    fun clearCrop() { hasCropBox = false; cropRect.setEmpty(); invalidate() }
     fun captureCropBitmap(): Bitmap? {
-        if (!hasValidCrop()) return null
-        val prevSel = selectedSticker
-        selectedSticker = null
-        isCapturingCrop = true
+        if (!hasCropBox || cropRect.width() < 20f || cropRect.height() < 20f) return null
+        val prevSel = selectedSticker; val prevMode = readingMode
+        selectedSticker = null; isCapturingCrop = true; pdfBmpPaint.colorFilter = null
         val cw = cropRect.width().toInt().coerceIn(1, 2000)
         val ch = cropRect.height().toInt().coerceIn(1, 2000)
         return try {
             val out = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
-            val c = Canvas(out)
-            c.drawColor(Color.WHITE)
+            val c = Canvas(out); c.drawColor(Color.WHITE)
             c.translate(-cropRect.left, -cropRect.top)
             drawDocument(c, allowAsync = false)
             out
         } catch (_: OutOfMemoryError) {
-            pool.invalidateTilesOnly(); System.gc(); null
+            pool.invalidateTilesOnly(); clearBakedPages(); System.gc(); null
         } finally {
-            selectedSticker = prevSel; isCapturingCrop = false
+            selectedSticker = prevSel; isCapturingCrop = false; setReadingMode(prevMode)
         }
     }
 
@@ -362,21 +535,30 @@ class TiledPdfView(context: Context) : View(context) {
     private fun decodeSafeBitmap(path: String): Bitmap? {
         if (path.isEmpty() || failedImages.contains(path)) return null
         return try {
-            val f = File(path)
-            if (!f.exists() || f.length() == 0L) { failedImages.add(path); return null }
+            val f = File(path); if (!f.exists() || f.length() == 0L) { failedImages.add(path); return null }
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, opts)
             if (opts.outWidth <= 0 || opts.outHeight <= 0) { failedImages.add(path); return null }
-            val maxDim = max(opts.outWidth, opts.outHeight)
             var sample = 1
-            while (maxDim / sample > 1024) sample *= 2
-            val loadOpts = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.RGB_565 }
-            BitmapFactory.decodeFile(path, loadOpts).also { if (it == null) failedImages.add(path) }
+            while (max(opts.outWidth, opts.outHeight) / sample > 1024) sample *= 2
+            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.RGB_565 })
+                .also { if (it == null) failedImages.add(path) }
         } catch (_: OutOfMemoryError) {
-            pool.invalidateTilesOnly(); System.gc(); null
-        } catch (_: Throwable) {
-            failedImages.add(path); null
-        }
+            pool.invalidateTilesOnly(); clearBakedPages(); System.gc(); null
+        } catch (_: Throwable) { failedImages.add(path); null }
+    }
+
+    private fun retireBitmap(b: Bitmap) {
+        if (!b.isRecycled) retiredBitmaps.add(b to System.currentTimeMillis())
+    }
+
+    private fun invalidateBakedPage(pageIdx: Int) {
+        bakedPages.remove(pageIdx)?.let { retireBitmap(it.bmp) }
+    }
+
+    private fun clearBakedPages() {
+        for (v in bakedPages.values) retireBitmap(v.bmp)
+        bakedPages.clear()
     }
 
     private fun trimOffscreenStickers() {
@@ -384,17 +566,15 @@ class TiledPdfView(context: Context) : View(context) {
             if (p in (visFirst - 2)..(visLast + 2)) continue
             for (st in list) {
                 if (st.type == AnnotationStore.STICKER_IMAGE && st.bitmap != null) {
-                    val b = st.bitmap!!
-                    st.bitmap = null
-                    retiredStickers.add(b to System.currentTimeMillis())
+                    retireBitmap(st.bitmap!!); st.bitmap = null
                 }
             }
         }
     }
 
-    private fun flushRetiredStickers(minAgeMs: Long) {
+    private fun flushRetiredBitmaps(minAgeMs: Long) {
         val now = System.currentTimeMillis()
-        val it = retiredStickers.iterator()
+        val it = retiredBitmaps.iterator()
         while (it.hasNext()) {
             val (bmp, atMs) = it.next()
             if (now - atMs >= minAgeMs) {
@@ -413,17 +593,15 @@ class TiledPdfView(context: Context) : View(context) {
     fun onHostPause() {
         hostActive = false
         uiHandler.removeCallbacks(maintTask)
+        uiHandler.removeCallbacks(scrollSaveTask)
         saveNow(async = false)
-        flushRetiredStickers(2000L)
+        flushRetiredBitmaps(2000L)
     }
 
     fun onTrimMemoryCritical() {
         val h = docHandle
-        if (h != 0L) Thread { PdfiumBridge.nativeReopenDoc(h) }.start()
-        pool.invalidateTilesOnly()
-        trimOffscreenStickers()
-        flushRetiredStickers(0L)
-        invalidate()
+        if (h != 0L) Thread { synchronized(docLifetimeLock) { if (docHandle == h) PdfiumBridge.nativeReopenDoc(h) } }.start()
+        pool.invalidateTilesOnly(); clearBakedPages(); trimOffscreenStickers(); flushRetiredBitmaps(0L); invalidate()
     }
 
     fun getHealthReport(): String {
@@ -431,49 +609,35 @@ class TiledPdfView(context: Context) : View(context) {
         val jUsed = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
         val jMax = rt.maxMemory() / (1024 * 1024)
         val nativeMb = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
-        val reopens = if (docHandle != 0L) PdfiumBridge.nativeGetReopenCount(docHandle) else 0
+        val reopens = synchronized(docLifetimeLock) { if (docHandle != 0L) PdfiumBridge.nativeGetReopenCount(docHandle) else 0 }
         val upMin = (System.currentTimeMillis() - appStartMs) / 60000L
-        return "Engine: PDFium C++ NDK (Tiled)\n" +
-            "Uptime: ${upMin} min\n" +
-            "Page: ${getCurrentPage()} / $pageCount\n" +
-            "Java RAM: $jUsed / $jMax MB\n" +
-            "Native RAM: $nativeMb MB\n" +
-            "Pool: ${pool.statsText()}\n" +
-            "Auto-Reopens: $reopens"
+        return "Engine: PDFium C++ NDK v3.0-pro\nUptime: ${upMin} min\nPage: ${getCurrentPage()} / $pageCount (Blank: ${docMeta.extraBlankPages})\nJava RAM: $jUsed / $jMax MB\nNative RAM: $nativeMb MB\nPool: ${pool.statsText()} | Baked: ${bakedPages.size}/$maxBakedPages\nAuto-Reopens: $reopens"
     }
 
     fun release() {
         destroyed = true
-        uiHandler.removeCallbacks(maintTask)
-        removeCallbacks(hideSbRunnable)
+        uiHandler.removeCallbacks(maintTask); uiHandler.removeCallbacks(scrollSaveTask); removeCallbacks(hideSbRunnable)
         saveNow(async = false)
         synchronized(queueLock) { pendingThumbs.clear(); pendingTiles.clear(); queueLock.notifyAll() }
         try { workerThread?.join(1500) } catch (_: Throwable) {}
-        val h = docHandle; docHandle = 0L
-        if (h != 0L) PdfiumBridge.nativeClose(h)
-        pool.releaseAll()
-        flushRetiredStickers(0L)
+        synchronized(docLifetimeLock) {
+            val h = docHandle; docHandle = 0L
+            if (h != 0L) PdfiumBridge.nativeClose(h)
+        }
+        clearBakedPages(); pool.releaseAll(); flushRetiredBitmaps(0L)
     }
-
-    // PART2_MARKER
 
     private fun recomputeLayout(keepPage: Int) {
         if (width <= 0 || pageCount == 0) return
         val fitW = (width - pad * 2f).coerceAtLeast(100f)
-        val dw = FloatArray(pageCount)
-        val dh = FloatArray(pageCount)
-        val top = FloatArray(pageCount)
+        val dw = FloatArray(pageCount); val dh = FloatArray(pageCount); val top = FloatArray(pageCount)
         var y = pad
         for (i in 0 until pageCount) {
             val aspect = (pagePtsH[i] / pagePtsW[i].coerceAtLeast(1f)).coerceIn(0.25f, 4.0f)
-            dw[i] = fitW; dh[i] = fitW * aspect; top[i] = y
-            y += dh[i] + pageGap
+            dw[i] = fitW; dh[i] = fitW * aspect; top[i] = y; y += dh[i] + pageGap
         }
         dispW = dw; dispH = dh; pageTop = top; totalDocH = y; lastLayoutW = width
-        if (keepPage in 1..pageCount) {
-            scrollX = 0f
-            scrollY = (pageTop[keepPage - 1] - pad).coerceAtLeast(0f) * userScale
-        }
+        if (keepPage in 1..pageCount) { scrollX = 0f; scrollY = (pageTop[keepPage - 1] - pad).coerceAtLeast(0f) * userScale }
         clampScroll()
     }
 
@@ -481,9 +645,7 @@ class TiledPdfView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && w != lastLayoutW && pageCount > 0) {
             val keep = if (pendingJumpPage > 0) { val p = pendingJumpPage; pendingJumpPage = 0; p } else getCurrentPage().coerceAtLeast(1)
-            pool.invalidateAll()
-            recomputeLayout(keepPage = keep)
-            reportPage()
+            pool.invalidateAll(); recomputeLayout(keepPage = keep); reportPage()
         }
     }
 
@@ -493,22 +655,24 @@ class TiledPdfView(context: Context) : View(context) {
     }
 
     private fun clampScroll() {
-        val maxX = max(0f, width * userScale - width)
-        val maxY = max(0f, totalDocH * userScale - height + 120f)
-        scrollX = scrollX.coerceIn(0f, maxX)
-        scrollY = scrollY.coerceIn(0f, maxY)
+        scrollX = scrollX.coerceIn(0f, max(0f, width * userScale - width))
+        scrollY = scrollY.coerceIn(0f, max(0f, totalDocH * userScale - height + 120f))
     }
 
     private fun showScrollbar() {
         lastScrollMs = System.currentTimeMillis()
-        removeCallbacks(hideSbRunnable)
-        postDelayed(hideSbRunnable, 1900)
+        removeCallbacks(hideSbRunnable); postDelayed(hideSbRunnable, 1900)
     }
 
     private fun reportPage() {
         showScrollbar()
         val cur = getCurrentPage()
-        if (cur != lastReportedPage) { lastReportedPage = cur; onPageChanged?.invoke(cur, pageCount) }
+        if (cur != lastReportedPage) {
+            lastReportedPage = cur; onPageChanged?.invoke(cur, pageCount)
+            scrollDirty = true
+            uiHandler.removeCallbacks(scrollSaveTask)
+            uiHandler.postDelayed(scrollSaveTask, 4000L)
+        }
     }
 
     override fun computeScroll() {
@@ -540,6 +704,13 @@ class TiledPdfView(context: Context) : View(context) {
                 canvas.drawRect(cropRect, cropBorderPaint)
             }
 
+            if (hoverActive && currentTool != AnnotationStore.TOOL_MOVE && currentTool != AnnotationStore.TOOL_CROP) {
+                val isEr = currentTool == AnnotationStore.TOOL_ERASER || currentTool == AnnotationStore.TOOL_PARTIAL_ERASER
+                hoverPaint.color = if (isEr) Color.parseColor("#EF4444") else inkColor
+                val r = if (isEr) 24f else max(6f, penThickness * 2.5f)
+                canvas.drawCircle(hoverX, hoverY, r, hoverPaint)
+            }
+
             if (pageCount > 0 && currentTool != AnnotationStore.TOOL_CROP) {
                 val lTop = 60f; val lBot = max(lTop + 20f, height - 60f)
                 if (leftThumbY < lTop || leftThumbY > lBot) leftThumbY = height * 0.5f
@@ -566,71 +737,57 @@ class TiledPdfView(context: Context) : View(context) {
                 canvas.drawRoundRect(pill, 30f, 30f, sbPillBg)
                 canvas.drawText(txt, pill.centerX(), pill.centerY() + 11f, sbPillText)
             }
-
             if (hasLaser) postInvalidateOnAnimation()
         } catch (_: OutOfMemoryError) {
-            pool.invalidateTilesOnly(); System.gc()
+            pool.invalidateTilesOnly(); clearBakedPages(); System.gc()
         } catch (_: Throwable) {}
     }
 
     private fun drawDocument(canvas: Canvas, allowAsync: Boolean): Boolean {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
         if (pageCount == 0 || pageTop.isEmpty()) {
-            canvas.drawText("Tap '📚' to Open or Import PDF", width / 2f, height / 2f, hintPaint)
-            return false
+            canvas.drawText("Tap '📚' to Open or Import PDF", width / 2f, height / 2f, hintPaint); return false
         }
         frameId++
-        val nowMs = SystemClock.uptimeMillis()
-        val nowWall = System.currentTimeMillis()
+        val nowMs = SystemClock.uptimeMillis(); val nowWall = System.currentTimeMillis()
         val safeScale = userScale.coerceAtLeast(0.1f)
-        val visDocTop = scrollY / safeScale
-        val visDocBot = (scrollY + height) / safeScale
-        val visDocLeft = scrollX / safeScale
-        val visDocRight = (scrollX + width) / safeScale
-
+        val visDocTop = scrollY / safeScale; val visDocBot = (scrollY + height) / safeScale
+        val visDocLeft = scrollX / safeScale; val visDocRight = (scrollX + width) / safeScale
         val first = pageIndexAtDocY(visDocTop)
-        var last = first
-        while (last + 1 < pageCount && pageTop[last + 1] <= visDocBot) last++
-
-        val levelIdx = pickLevelIndex()
-        val levelScale = zoomLevels[levelIdx]
+        var last = first; while (last + 1 < pageCount && pageTop[last + 1] <= visDocBot) last++
+        val levelIdx = pickLevelIndex(); val levelScale = zoomLevels[levelIdx]
         visFirst = first; visLast = last; curLevelIdx = levelIdx
 
-        val newThumbs = ArrayList<Int>()
-        val newTiles = ArrayList<TileJob>()
+        val newThumbs = ArrayList<Int>(); val newTiles = ArrayList<TileJob>()
         var hasLaser = false
 
-        canvas.save()
-        canvas.translate(-scrollX, -scrollY)
-        canvas.scale(userScale, userScale)
-
+        canvas.save(); canvas.translate(-scrollX, -scrollY); canvas.scale(userScale, userScale)
         for (p in first..last) {
             val pTop = pageTop[p]; val pW = dispW[p]; val pH = dispH[p]
-            synchronized(pool.lock) {
-                dstRect.set(pad, pTop, pad + pW, pTop + pH)
-                canvas.drawRect(dstRect, pagePaint)
-                val th = pool.getThumb(p, frameId, nowMs)
-                if (th != null && !th.bitmap.isRecycled) {
-                    srcRect.set(0, 0, th.drawW, th.drawH)
-                    canvas.drawBitmap(th.bitmap, srcRect, dstRect, bmpPaint)
-                } else if (allowAsync) {
-                    newThumbs.add(p)
-                }
+            dstRect.set(pad, pTop, pad + pW, pTop + pH)
+            canvas.drawRect(dstRect, pagePaint)
 
-                val fullW = (pW * levelScale).roundToInt().coerceAtLeast(1)
-                val fullH = (pH * levelScale).roundToInt().coerceAtLeast(1)
-                val pxL = ((visDocLeft - pad) * levelScale).coerceIn(0f, fullW.toFloat())
-                val pxT = ((visDocTop - pTop) * levelScale).coerceIn(0f, fullH.toFloat())
-                val pxR = ((visDocRight - pad) * levelScale).coerceIn(0f, fullW.toFloat())
-                val pxB = ((visDocBot - pTop) * levelScale).coerceIn(0f, fullH.toFloat())
-                if (pxR > pxL && pxB > pxT) {
-                    val ts = pool.tileSize
-                    val tx0 = floor(pxL / ts).toInt().coerceAtLeast(0)
-                    val tx1 = ceil(pxR / ts).toInt() - 1
-                    val ty0 = floor(pxT / ts).toInt().coerceAtLeast(0)
-                    val ty1 = ceil(pxB / ts).toInt() - 1
-                    for (ty in ty0..ty1) {
-                        for (tx in tx0..tx1) {
+            if (p >= pdfPageCount) {
+                StrokeRenderer.drawBlankBackground(canvas, docMeta.blankStyle, pad, pTop, pW, pH)
+            } else {
+                synchronized(pool.lock) {
+                    val th = pool.getThumb(p, frameId, nowMs)
+                    if (th != null && !th.bitmap.isRecycled) {
+                        srcRect.set(0, 0, th.drawW, th.drawH)
+                        canvas.drawBitmap(th.bitmap, srcRect, dstRect, pdfBmpPaint)
+                    } else if (allowAsync) newThumbs.add(p)
+
+                    val fullW = (pW * levelScale).roundToInt().coerceAtLeast(1)
+                    val fullH = (pH * levelScale).roundToInt().coerceAtLeast(1)
+                    val pxL = ((visDocLeft - pad) * levelScale).coerceIn(0f, fullW.toFloat())
+                    val pxT = ((visDocTop - pTop) * levelScale).coerceIn(0f, fullH.toFloat())
+                    val pxR = ((visDocRight - pad) * levelScale).coerceIn(0f, fullW.toFloat())
+                    val pxB = ((visDocBot - pTop) * levelScale).coerceIn(0f, fullH.toFloat())
+                    if (pxR > pxL && pxB > pxT) {
+                        val ts = pool.tileSize
+                        val tx0 = floor(pxL / ts).toInt().coerceAtLeast(0); val tx1 = ceil(pxR / ts).toInt() - 1
+                        val ty0 = floor(pxT / ts).toInt().coerceAtLeast(0); val ty1 = ceil(pxB / ts).toInt() - 1
+                        for (ty in ty0..ty1) for (tx in tx0..tx1) {
                             val tLeft = tx * ts; val tTop = ty * ts
                             val tW = min(ts, fullW - tLeft); val tH = min(ts, fullH - tTop)
                             if (tW <= 0 || tH <= 0) continue
@@ -639,20 +796,26 @@ class TiledPdfView(context: Context) : View(context) {
                             if (entry != null && !entry.bitmap.isRecycled) {
                                 srcRect.set(0, 0, entry.drawW, entry.drawH)
                                 dstRect.set(pad + tLeft / levelScale, pTop + tTop / levelScale, pad + (tLeft + entry.drawW) / levelScale, pTop + (tTop + entry.drawH) / levelScale)
-                                canvas.drawBitmap(entry.bitmap, srcRect, dstRect, bmpPaint)
-                            } else if (allowAsync) {
-                                newTiles.add(TileJob(key, fullW, fullH, tLeft, tTop, tW, tH))
-                            }
+                                canvas.drawBitmap(entry.bitmap, srcRect, dstRect, pdfBmpPaint)
+                            } else if (allowAsync) newTiles.add(TileJob(key, fullW, fullH, tLeft, tTop, tW, tH))
                         }
                     }
                 }
             }
 
-            pageStickers[p]?.let { list -> for (st in list) drawSticker(canvas, st, pad, pTop, pW, pH) }
+            if (searchHits.isNotEmpty()) {
+                for ((idx, hit) in searchHits.withIndex()) {
+                    if (hit.pageIdx != p) continue
+                    dstRect.set(pad + hit.l * pW, pTop + hit.t * pH, pad + hit.r * pW, pTop + hit.b * pH)
+                    canvas.drawRect(dstRect, if (idx == activeSearchIdx) searchActivePaint else searchHitPaint)
+                }
+            }
+
+            pageStickers[p]?.let { for (st in it) drawSticker(canvas, st, pad, pTop, pW, pH) }
             val activeHere = if (activeStrokePage == p) activeStroke else null
             val list = pageStrokes[p]
             if ((list != null && list.isNotEmpty()) || activeHere != null) {
-                if (drawStrokesForPage(canvas, list, activeHere, pad, pTop, pW, pH, nowWall)) hasLaser = true
+                if (drawStrokesForPage(canvas, p, list, activeHere, pad, pTop, pW, pH, nowWall)) hasLaser = true
             }
         }
         canvas.restore()
@@ -661,12 +824,95 @@ class TiledPdfView(context: Context) : View(context) {
             synchronized(queueLock) {
                 for (p in newThumbs) pendingThumbs.add(p)
                 for (j in newTiles) pendingTiles[j.key] = j
-                while (pendingTiles.size > 48) {
-                    val fk = pendingTiles.keys.firstOrNull() ?: break
-                    pendingTiles.remove(fk)
-                }
+                while (pendingTiles.size > 48) { val fk = pendingTiles.keys.firstOrNull() ?: break; pendingTiles.remove(fk) }
                 queueLock.notifyAll()
             }
+        }
+        return hasLaser
+    }
+
+    private fun getOrBakePageLayer(pageIdx: Int, strokes: List<Stroke>, pW: Float, pH: Float): Bitmap? {
+        val staticCount = strokes.count { it.tool != AnnotationStore.TOOL_LASER }
+        if (staticCount == 0) return null
+        val existing = bakedPages[pageIdx]
+        if (existing != null && existing.strokeCount == staticCount && !existing.bmp.isRecycled) {
+            existing.lastFrame = frameId; return existing.bmp
+        }
+        existing?.let { retireBitmap(it.bmp); bakedPages.remove(pageIdx) }
+        val aspect = pH / pW.coerceAtLeast(1f)
+        var bw = min(1024, pW.roundToInt().coerceAtLeast(120))
+        var bh = (bw * aspect).roundToInt().coerceAtLeast(120)
+        if (bh > 1448) { bh = 1448; bw = (bh / aspect).roundToInt().coerceAtLeast(120) }
+        return try {
+            while (bakedPages.size >= maxBakedPages) {
+                val oldest = bakedPages.entries.firstOrNull() ?: break
+                retireBitmap(oldest.value.bmp); bakedPages.remove(oldest.key)
+            }
+            val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            val hasHL = strokes.any { it.tool == AnnotationStore.TOOL_HIGHLIGHT }
+            if (hasHL) {
+                val sv = c.saveLayer(0f, 0f, bw.toFloat(), bh.toFloat(), hlLayerPaint)
+                try {
+                    for (st in strokes) if (st.tool == AnnotationStore.TOOL_HIGHLIGHT) {
+                        StrokeRenderer.drawSingleStroke(c, st, 0f, 0f, bw.toFloat(), bh.toFloat(), 255, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect)
+                    }
+                } finally { c.restoreToCount(sv) }
+            }
+            for (st in strokes) if (st.tool != AnnotationStore.TOOL_HIGHLIGHT && st.tool != AnnotationStore.TOOL_LASER) {
+                StrokeRenderer.drawSingleStroke(c, st, 0f, 0f, bw.toFloat(), bh.toFloat(), 255, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect)
+            }
+            bakedPages[pageIdx] = BakedLayer(bmp, staticCount, frameId)
+            bmp
+        } catch (_: OutOfMemoryError) { clearBakedPages(); null }
+    }
+
+    private fun drawStrokesForPage(canvas: Canvas, pIdx: Int, strokes: ArrayList<Stroke>?, activeHere: Stroke?, left: Float, top: Float, pW: Float, pH: Float, now: Long): Boolean {
+        var hasLaser = false
+        val totalPts = strokes?.sumOf { it.xs.size } ?: 0
+        val useBake = !isCapturingCrop && userScale <= 1.85f && strokes != null && (strokes.size >= 6 || totalPts >= 140)
+        if (useBake) {
+            val baked = getOrBakePageLayer(pIdx, strokes!!, pW, pH)
+            if (baked != null && !baked.isRecycled) {
+                dstRect.set(left, top, left + pW, top + pH)
+                canvas.drawBitmap(baked, null, dstRect, bmpPaint)
+            }
+        } else {
+            val hasHL = (activeHere?.tool == AnnotationStore.TOOL_HIGHLIGHT) || (strokes?.any { it.tool == AnnotationStore.TOOL_HIGHLIGHT } == true)
+            if (hasHL) {
+                val s = userScale.coerceAtLeast(0.1f)
+                val lL = max(left, scrollX / s); val lT = max(top, scrollY / s)
+                val lR = min(left + pW, (scrollX + width) / s); val lB = min(top + pH, (scrollY + height) / s)
+                if (lR > lL && lB > lT) {
+                    val sv = canvas.saveLayer(lL, lT, lR, lB, hlLayerPaint)
+                    try {
+                        strokes?.forEach { if (it.tool == AnnotationStore.TOOL_HIGHLIGHT) StrokeRenderer.drawSingleStroke(canvas, it, left, top, pW, pH, 255, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect) }
+                        if (activeHere?.tool == AnnotationStore.TOOL_HIGHLIGHT) StrokeRenderer.drawSingleStroke(canvas, activeHere, left, top, pW, pH, 255, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect)
+                    } finally { canvas.restoreToCount(sv) }
+                }
+            }
+            strokes?.forEach { if (it.tool != AnnotationStore.TOOL_HIGHLIGHT && it.tool != AnnotationStore.TOOL_LASER) StrokeRenderer.drawSingleStroke(canvas, it, left, top, pW, pH, 255, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect) }
+        }
+
+        if (strokes != null) {
+            val it = strokes.iterator()
+            while (it.hasNext()) {
+                val st = it.next(); if (st.tool != AnnotationStore.TOOL_LASER) continue
+                val age = now - st.createdAt
+                if (age >= st.durationMs) { it.remove(); continue }
+                val alpha = (255 * (1f - age.toFloat() / max(1L, st.durationMs))).toInt().coerceIn(0, 255)
+                StrokeRenderer.drawSingleStroke(canvas, st, left, top, pW, pH, alpha, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect)
+                hasLaser = true
+            }
+        }
+        if (activeHere != null && !(activeHere.tool == AnnotationStore.TOOL_HIGHLIGHT && !useBake)) {
+            if (activeHere.tool == AnnotationStore.TOOL_HIGHLIGHT) {
+                val sv = canvas.saveLayer(left, top, left + pW, top + pH, hlLayerPaint)
+                try { StrokeRenderer.drawSingleStroke(canvas, activeHere, left, top, pW, pH, 255, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect) } finally { canvas.restoreToCount(sv) }
+            } else {
+                StrokeRenderer.drawSingleStroke(canvas, activeHere, left, top, pW, pH, 255, inkPaint, hlPaint, laserGlowPaint, tmpPath, ovalRect)
+            }
+            if (activeHere.tool == AnnotationStore.TOOL_LASER) hasLaser = true
         }
         return hasLaser
     }
@@ -682,223 +928,155 @@ class TiledPdfView(context: Context) : View(context) {
             if (st.bitmap == null || st.bitmap!!.isRecycled) st.bitmap = decodeSafeBitmap(st.data)
             st.bitmap?.let { if (!it.isRecycled) canvas.drawBitmap(it, null, r, bmpPaint) }
         } else if (st.data.isNotEmpty()) {
-            val pd = 6f
-            val tSize = max(10f, st.textSizeNorm * pW)
-            val innerW = max(40, (r.width() - pd * 2f).toInt())
-            if (st.cachedLayout == null || st.cachedText != st.data || st.cachedInnerW != innerW ||
-                abs(st.cachedTextSize - tSize) > 0.5f || st.cachedColor != st.color) {
-                stickerTextPaint.color = st.color
-                stickerTextPaint.textSize = tSize
+            val pd = 6f; val tSize = max(10f, st.textSizeNorm * pW); val innerW = max(40, (r.width() - pd * 2f).toInt())
+            if (st.cachedLayout == null || st.cachedText != st.data || st.cachedInnerW != innerW || abs(st.cachedTextSize - tSize) > 0.5f || st.cachedColor != st.color) {
+                stickerTextPaint.color = st.color; stickerTextPaint.textSize = tSize
                 st.cachedLayout = StaticLayout.Builder.obtain(st.data, 0, st.data.length, stickerTextPaint, innerW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL).setIncludePad(false).build()
                 st.cachedText = st.data; st.cachedInnerW = innerW; st.cachedTextSize = tSize; st.cachedColor = st.color
             }
-            val sl = st.cachedLayout!!
-            r.bottom = r.top + max(24f, sl.height + pd * 2f)
-            st.h = r.height() / max(1f, pH)
+            val sl = st.cachedLayout!!; r.bottom = r.top + max(24f, sl.height + pd * 2f); st.h = r.height() / max(1f, pH)
             canvas.save(); canvas.translate(r.left + pd, r.top + pd); sl.draw(canvas); canvas.restore()
         }
-
         if (!isCapturingCrop && currentTool != AnnotationStore.TOOL_CROP && st === selectedSticker) {
             val inv = 1f / max(0.5f, userScale); val hr = 22f * inv
-            selBorderPaint.strokeWidth = 3.5f * inv
-            canvas.drawRect(r, selBorderPaint)
+            selBorderPaint.strokeWidth = 3.5f * inv; canvas.drawRect(r, selBorderPaint)
             handleTextPaint.textSize = 24f * inv
             handlePaint.color = Color.parseColor("#DC2626"); canvas.drawCircle(r.right, r.top, hr, handlePaint); canvas.drawText("✕", r.right, r.top + 8f * inv, handleTextPaint)
-            if (st.type == AnnotationStore.STICKER_TEXT) {
-                handlePaint.color = Color.parseColor("#2563EB"); canvas.drawCircle(r.left, r.top, hr, handlePaint); canvas.drawText("✎", r.left, r.top + 8f * inv, handleTextPaint)
-            }
+            if (st.type == AnnotationStore.STICKER_TEXT) { handlePaint.color = Color.parseColor("#2563EB"); canvas.drawCircle(r.left, r.top, hr, handlePaint); canvas.drawText("✎", r.left, r.top + 8f * inv, handleTextPaint) }
             handlePaint.color = Color.parseColor("#0284C7"); canvas.drawCircle(r.right, r.centerY(), hr * 0.85f, handlePaint); canvas.drawText("↔", r.right, r.centerY() + 8f * inv, handleTextPaint)
             handlePaint.color = Color.parseColor("#16A34A"); canvas.drawCircle(r.centerX(), r.bottom, hr * 0.85f, handlePaint); canvas.drawText("↕", r.centerX(), r.bottom + 8f * inv, handleTextPaint)
             handlePaint.color = Color.parseColor("#D97706"); canvas.drawCircle(r.right, r.bottom, hr * 0.9f, handlePaint); canvas.drawText("⤡", r.right, r.bottom + 8f * inv, handleTextPaint)
         }
     }
 
-    private fun drawStrokesForPage(canvas: Canvas, strokes: ArrayList<Stroke>?, activeHere: Stroke?, left: Float, top: Float, pW: Float, pH: Float, now: Long): Boolean {
-        var hasLaser = false
-        val hasHL = (activeHere?.tool == AnnotationStore.TOOL_HIGHLIGHT) || (strokes?.any { it.tool == AnnotationStore.TOOL_HIGHLIGHT } == true)
-        if (hasHL) {
-            val s = userScale.coerceAtLeast(0.1f)
-            val lL = max(left, scrollX / s); val lT = max(top, scrollY / s)
-            val lR = min(left + pW, (scrollX + width) / s); val lB = min(top + pH, (scrollY + height) / s)
-            if (lR > lL && lB > lT) {
-                val save = canvas.saveLayer(lL, lT, lR, lB, hlLayerPaint)
-                try {
-                    strokes?.forEach { if (it.tool == AnnotationStore.TOOL_HIGHLIGHT) drawSingleStroke(canvas, it, left, top, pW, pH, 255) }
-                    if (activeHere?.tool == AnnotationStore.TOOL_HIGHLIGHT) drawSingleStroke(canvas, activeHere, left, top, pW, pH, 255)
-                } finally { canvas.restoreToCount(save) }
-            }
-        }
-        if (strokes != null) {
-            val it = strokes.iterator()
-            while (it.hasNext()) {
-                val st = it.next()
-                if (st.tool == AnnotationStore.TOOL_HIGHLIGHT) continue
-                if (st.tool == AnnotationStore.TOOL_LASER) {
-                    val age = now - st.createdAt
-                    if (age >= st.durationMs) { it.remove(); continue }
-                    val alpha = (255 * (1f - age.toFloat() / max(1L, st.durationMs))).toInt().coerceIn(0, 255)
-                    drawSingleStroke(canvas, st, left, top, pW, pH, alpha)
-                    hasLaser = true
-                } else drawSingleStroke(canvas, st, left, top, pW, pH, 255)
-            }
-        }
-        if (activeHere != null && activeHere.tool != AnnotationStore.TOOL_HIGHLIGHT) {
-            drawSingleStroke(canvas, activeHere, left, top, pW, pH, 255)
-            if (activeHere.tool == AnnotationStore.TOOL_LASER) hasLaser = true
-        }
-        return hasLaser
-    }
-
-    private fun drawSingleStroke(canvas: Canvas, st: Stroke, left: Float, top: Float, pW: Float, pH: Float, alpha: Int) {
-        val n = st.xs.size
-        if (n < 1) return
-        val wPx = st.widthNorm * pW
-        if (st.tool == AnnotationStore.TOOL_INK || st.tool == AnnotationStore.TOOL_RAINBOW) {
-            inkPaint.alpha = 255
-            if (n == 1) {
-                inkPaint.color = if (st.tool == AnnotationStore.TOOL_RAINBOW && st.segColors.isNotEmpty()) st.segColors[0] else st.color
-                inkPaint.strokeWidth = wPx * 1.15f
-                canvas.drawPoint(left + st.xs[0] * pW, top + st.ys[0] * pH, inkPaint)
-                return
-            }
-            var p0x = left + st.xs[0] * pW; var p0y = top + st.ys[0] * pH
-            var lastMidX = p0x; var lastMidY = p0y
-            var curCol = if (st.tool == AnnotationStore.TOOL_RAINBOW && st.segColors.isNotEmpty()) st.segColors[0] else st.color
-            var curW = max(1f, wPx * (if (st.ws.isNotEmpty()) st.ws[0] else 1f) * 1.25f)
-            var pathOpen = false; var segs = 0
-            for (i in 1 until n) {
-                val p1x = left + st.xs[i] * pW; val p1y = top + st.ys[i] * pH
-                val midX = (p0x + p1x) * 0.5f; val midY = (p0y + p1y) * 0.5f
-                var wf = if (i < st.ws.size) st.ws[i] else 1f
-                if (i == 1 || i == n - 1) wf *= 0.80f
-                val c = if (st.tool == AnnotationStore.TOOL_RAINBOW && i < st.segColors.size) st.segColors[i] else st.color
-                val w = max(1f, wPx * wf * 1.25f)
-                if (!pathOpen || c != curCol || abs(w - curW) > 0.45f || segs >= 32) {
-                    if (pathOpen) { inkPaint.color = curCol; inkPaint.strokeWidth = curW; canvas.drawPath(tmpPath, inkPaint) }
-                    tmpPath.reset(); tmpPath.moveTo(lastMidX, lastMidY)
-                    curCol = c; curW = w; pathOpen = true; segs = 0
-                }
-                tmpPath.quadTo(p0x, p0y, midX, midY); segs++
-                lastMidX = midX; lastMidY = midY; p0x = p1x; p0y = p1y
-            }
-            tmpPath.lineTo(p0x, p0y)
-            inkPaint.color = curCol; inkPaint.strokeWidth = curW
-            canvas.drawPath(tmpPath, inkPaint)
-            return
-        }
-        tmpPath.reset()
-        val x0 = left + st.xs[0] * pW; val y0 = top + st.ys[0] * pH
-        tmpPath.moveTo(x0, y0)
-        if (n == 1) tmpPath.lineTo(x0 + 0.5f, y0 + 0.5f)
-        else {
-            for (i in 1 until n - 1) {
-                val xi = left + st.xs[i] * pW; val yi = top + st.ys[i] * pH
-                val xn = left + st.xs[i + 1] * pW; val yn = top + st.ys[i + 1] * pH
-                tmpPath.quadTo(xi, yi, (xi + xn) * 0.5f, (yi + yn) * 0.5f)
-            }
-            tmpPath.lineTo(left + st.xs[n - 1] * pW, top + st.ys[n - 1] * pH)
-        }
-        if (st.tool == AnnotationStore.TOOL_HIGHLIGHT) {
-            hlPaint.color = st.color; hlPaint.alpha = 255; hlPaint.strokeWidth = wPx; canvas.drawPath(tmpPath, hlPaint)
-        } else if (st.tool == AnnotationStore.TOOL_LASER) {
-            laserGlowPaint.color = Color.parseColor("#FF2E63"); laserGlowPaint.alpha = (alpha * 0.35f).toInt(); laserGlowPaint.strokeWidth = wPx * 2.2f
-            canvas.drawPath(tmpPath, laserGlowPaint)
-            inkPaint.color = Color.parseColor("#FF2E63"); inkPaint.alpha = alpha; inkPaint.strokeWidth = wPx
-            canvas.drawPath(tmpPath, inkPaint)
-        }
-    }
-
     private fun startWorker() {
         workerThread = Thread({
             while (!destroyed) {
-                var thumbPage: Int? = null; var tileJob: TileJob? = null
-                var myGen = 0; var myHandle = 0L
+                var thumbPage: Int? = null; var tileJob: TileJob? = null; var myGen = 0
                 synchronized(queueLock) {
-                    while (!destroyed && pendingThumbs.isEmpty() && pendingTiles.isEmpty()) {
-                        try { queueLock.wait() } catch (_: InterruptedException) {}
-                    }
+                    while (!destroyed && pendingThumbs.isEmpty() && pendingTiles.isEmpty()) { try { queueLock.wait() } catch (_: InterruptedException) {} }
                     if (destroyed) return@Thread
-                    myGen = openGen; myHandle = docHandle
+                    myGen = openGen
                     val f = visFirst; val l = visLast; val lvl = curLevelIdx
                     val thIt = pendingThumbs.iterator()
-                    while (thIt.hasNext()) {
-                        val cand = thIt.next(); thIt.remove()
-                        if (cand in (f - 1)..(l + 1) && !pool.hasThumb(cand)) { thumbPage = cand; break }
-                    }
+                    while (thIt.hasNext()) { val c = thIt.next(); thIt.remove(); if (c in (f - 1)..(l + 1) && c < pdfPageCount && !pool.hasThumb(c)) { thumbPage = c; break } }
                     if (thumbPage == null) {
                         val tIt = pendingTiles.entries.iterator()
-                        while (tIt.hasNext()) {
-                            val j = tIt.next().value; tIt.remove()
-                            if (j.key.page in f..l && j.key.level == lvl && !pool.hasTile(j.key)) { tileJob = j; break }
-                        }
+                        while (tIt.hasNext()) { val j = tIt.next().value; tIt.remove(); if (j.key.page in f..l && j.key.page < pdfPageCount && j.key.level == lvl && !pool.hasTile(j.key)) { tileJob = j; break } }
                     }
                 }
-                if (myHandle == 0L || myGen != openGen) continue
+                if (myGen != openGen) continue
                 if (thumbPage != null) {
                     val p = thumbPage!!
-                    if (p in 0 until pageCount) {
+                    if (p in 0 until pdfPageCount) {
                         val aspect = (pagePtsH[p] / pagePtsW[p].coerceAtLeast(1f)).coerceIn(0.25f, 4.0f)
                         var tw = pool.thumbW; var th = (tw * aspect).roundToInt().coerceAtLeast(1)
                         if (th > pool.thumbH) { th = pool.thumbH; tw = (th / aspect).roundToInt().coerceAtLeast(1) }
-                        val bmp = pool.borrowThumbBitmap(frameId, visFirst, visLast)
-                        if (bmp != null) {
-                            if (PdfiumBridge.nativeRenderTile(myHandle, p, tw, th, 0, 0, tw, th, bmp) && myGen == openGen) {
-                                pool.commitThumb(p, bmp, tw, th, frameId); postInvalidate()
-                            } else pool.returnThumbBitmap(bmp)
-                        }
+                        val bmp = pool.borrowThumbBitmap(frameId, visFirst, visLast) ?: continue
+                        val ok = synchronized(docLifetimeLock) { if (docHandle != 0L && myGen == openGen) PdfiumBridge.nativeRenderTile(docHandle, p, tw, th, 0, 0, tw, th, bmp) else false }
+                        if (ok && myGen == openGen) { pool.commitThumb(p, bmp, tw, th, frameId); postInvalidate() } else pool.returnThumbBitmap(bmp)
                     }
                 } else if (tileJob != null) {
                     val j = tileJob!!
-                    val bmp = pool.borrowTileBitmap(frameId, visFirst, visLast)
-                    if (bmp != null) {
-                        if (PdfiumBridge.nativeRenderTile(myHandle, j.key.page, j.fullW, j.fullH, j.left, j.top, j.w, j.h, bmp)
-                            && myGen == openGen && j.key.level == curLevelIdx) {
-                            pool.commitTile(j.key, bmp, j.w, j.h, frameId); postInvalidate()
-                        } else pool.returnTileBitmap(bmp)
-                    }
+                    val bmp = pool.borrowTileBitmap(frameId, visFirst, visLast) ?: continue
+                    val ok = synchronized(docLifetimeLock) { if (docHandle != 0L && myGen == openGen) PdfiumBridge.nativeRenderTile(docHandle, j.key.page, j.fullW, j.fullH, j.left, j.top, j.w, j.h, bmp) else false }
+                    if (ok && myGen == openGen && j.key.level == curLevelIdx) { pool.commitTile(j.key, bmp, j.w, j.h, frameId); postInvalidate() } else pool.returnTileBitmap(bmp)
                 }
             }
         }, "pdfium-tile-worker").apply { start() }
     }
 
-    private fun hitCircle(x: Float, y: Float, cx: Float, cy: Float, r: Float): Boolean {
-        val dx = x - cx; val dy = y - cy; return dx * dx + dy * dy <= r * r
-    }
-
-    private fun eraseAt(pIdx: Int, nx: Float, ny: Float) {
-        val list = pageStrokes[pIdx] ?: return
-        val aspect = dispH[pIdx] / dispW[pIdx].coerceAtLeast(1f)
-        val threshSq = 0.025f * 0.025f
-        val it = list.iterator(); var removed = false
-        while (it.hasNext()) {
-            val st = it.next()
-            for (i in st.xs.indices) {
-                val dx = st.xs[i] - nx; val dy = (st.ys[i] - ny) * aspect
-                if (dx * dx + dy * dy < threshSq) { it.remove(); removed = true; break }
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> { hoverActive = true; hoverX = event.x; hoverY = event.y; invalidate(); return true }
+                MotionEvent.ACTION_HOVER_EXIT -> { hoverActive = false; invalidate(); return true }
             }
         }
-        if (removed) { dirty = true; invalidate() }
+        return super.onHoverEvent(event)
     }
 
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        return try { onTouchSafe(e) } catch (_: Throwable) { true }
+    private fun hitCircle(x: Float, y: Float, cx: Float, cy: Float, r: Float): Boolean = (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r
+
+    private fun segDist(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+        val dx = x2 - x1; val dy = y2 - y1; val lenSq = dx * dx + dy * dy
+        if (lenSq < 1e-8f) return hypot(px - x1, py - y1)
+        val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+        return hypot(px - (x1 + t * dx), py - (y1 + t * dy))
     }
+
+    private fun isShapeHit(st: Stroke, nx: Float, ny: Float, aspect: Float, r: Float): Boolean {
+        if (st.xs.size < 2) return false
+        val x0 = st.xs[0]; val y0 = st.ys[0] * aspect; val x1 = st.xs.last(); val y1 = st.ys.last() * aspect
+        val py = ny * aspect
+        return when (st.tool) {
+            AnnotationStore.TOOL_LINE, AnnotationStore.TOOL_ARROW -> segDist(nx, py, x0, y0, x1, y1) <= r
+            AnnotationStore.TOOL_RECT -> segDist(nx, py, x0, y0, x1, y0) <= r || segDist(nx, py, x1, y0, x1, y1) <= r || segDist(nx, py, x1, y1, x0, y1) <= r || segDist(nx, py, x0, y1, x0, y0) <= r
+            AnnotationStore.TOOL_CIRCLE -> {
+                val cx = (x0 + x1) * 0.5f; val cy = (y0 + y1) * 0.5f
+                val rx = abs(x1 - x0) * 0.5f; val ry = abs(y1 - y0) * 0.5f
+                if (rx < 0.01f || ry < 0.01f) segDist(nx, py, x0, y0, x1, y1) <= r
+                else abs(hypot((nx - cx) / rx, (py - cy) / ry) - 1f) <= r / min(rx, ry)
+            }
+            else -> false
+        }
+    }
+
+    private fun eraseAt(pIdx: Int, nx: Float, ny: Float, partial: Boolean) {
+        val list = pageStrokes[pIdx] ?: return
+        val aspect = dispH[pIdx] / dispW[pIdx].coerceAtLeast(1f)
+        val rNorm = 0.026f; val rSq = rNorm * rNorm
+        val next = ArrayList<Stroke>(list.size); var changed = false
+        for (st in list) {
+            if (st.tool == AnnotationStore.TOOL_LASER) { next.add(st); continue }
+            if (AnnotationStore.isShapeTool(st.tool)) {
+                if (isShapeHit(st, nx, ny, aspect, rNorm)) changed = true else next.add(st)
+                continue
+            }
+            var hit = false
+            for (i in st.xs.indices) {
+                val dx = st.xs[i] - nx; val dy = (st.ys[i] - ny) * aspect
+                if (dx * dx + dy * dy <= rSq) { hit = true; break }
+            }
+            if (!hit) { next.add(st); continue }
+            changed = true
+            if (!partial) continue
+            var chunk: Stroke? = null
+            for (i in st.xs.indices) {
+                val dx = st.xs[i] - nx; val dy = (st.ys[i] - ny) * aspect
+                if (dx * dx + dy * dy > rSq) {
+                    if (chunk == null) chunk = Stroke(st.tool, st.color, st.widthNorm)
+                    chunk.xs.add(st.xs[i]); chunk.ys.add(st.ys[i])
+                    chunk.ws.add(if (i < st.ws.size) st.ws[i] else 1f)
+                    if (st.tool == AnnotationStore.TOOL_RAINBOW && i < st.segColors.size) chunk.segColors.add(st.segColors[i])
+                } else if (chunk != null) {
+                    if (chunk.xs.size >= 2) next.add(chunk)
+                    chunk = null
+                }
+            }
+            if (chunk != null && chunk.xs.size >= 2) next.add(chunk)
+        }
+        if (changed) {
+            pageStrokes[pIdx] = next; eraserChanged = true; invalidateBakedPage(pIdx); dirty = true; invalidate()
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean = try { onTouchSafe(e) } catch (_: Throwable) { true }
 
     private fun onTouchSafe(e: MotionEvent): Boolean {
         if (e.pointerCount <= 0) return true
+        hoverActive = false
         scaleDetector.onTouchEvent(e)
         val action = e.actionMasked
 
         if (e.pointerCount >= 2) {
             activeStroke = null; activeStrokePage = -1; dragMode = 0; dragLeft = false; dragRight = false
             multiTouchLock = true; isPanning = true
-            if (action == MotionEvent.ACTION_POINTER_DOWN) {
-                lastX = (e.getX(0) + e.getX(1)) * 0.5f; lastY = (e.getY(0) + e.getY(1)) * 0.5f
-            } else if (action == MotionEvent.ACTION_MOVE && !scaleDetector.isInProgress) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN) { lastX = (e.getX(0) + e.getX(1)) * 0.5f; lastY = (e.getY(0) + e.getY(1)) * 0.5f }
+            else if (action == MotionEvent.ACTION_MOVE && !scaleDetector.isInProgress) {
                 val cx = (e.getX(0) + e.getX(1)) * 0.5f; val cy = (e.getY(0) + e.getY(1)) * 0.5f
-                scrollX -= (cx - lastX); scrollY -= (cy - lastY); lastX = cx; lastY = cy
-                clampScroll(); reportPage(); invalidate()
+                scrollX -= (cx - lastX); scrollY -= (cy - lastY); lastX = cx; lastY = cy; clampScroll(); reportPage(); invalidate()
             }
             return true
         }
@@ -911,17 +1089,11 @@ class TiledPdfView(context: Context) : View(context) {
         if (sel != null && selectedStickerPage in 0 until pageCount && pageTop.isNotEmpty() && currentTool != AnnotationStore.TOOL_CROP) {
             val docX = (scrollX + e.x) / userScale; val docY = (scrollY + e.y) / userScale
             val pW = dispW[selectedStickerPage]; val pH = dispH[selectedStickerPage]
-            val r = stickerRect(sel, pad, pageTop[selectedStickerPage], pW, pH)
-            val hitR = 44f / max(0.5f, userScale)
+            val r = stickerRect(sel, pad, pageTop[selectedStickerPage], pW, pH); val hitR = 44f / max(0.5f, userScale)
             if (action == MotionEvent.ACTION_DOWN) {
                 when {
-                    hitCircle(docX, docY, r.right, r.top, hitR) -> {
-                        pageStickers[selectedStickerPage]?.remove(sel); selectedSticker = null; selectedStickerPage = -1
-                        dirty = true; saveNow(async = true); invalidate(); return true
-                    }
-                    sel.type == AnnotationStore.STICKER_TEXT && hitCircle(docX, docY, r.left, r.top, hitR) -> {
-                        onEditTextSticker?.invoke(sel); return true
-                    }
+                    hitCircle(docX, docY, r.right, r.top, hitR) -> { pageStickers[selectedStickerPage]?.remove(sel); selectedSticker = null; selectedStickerPage = -1; dirty = true; saveNow(async = true); invalidate(); return true }
+                    sel.type == AnnotationStore.STICKER_TEXT && hitCircle(docX, docY, r.left, r.top, hitR) -> { onEditTextSticker?.invoke(sel); return true }
                     hitCircle(docX, docY, r.right, r.bottom, hitR) -> { dragMode = 4; lastX = docX; lastY = docY; return true }
                     hitCircle(docX, docY, r.right, r.centerY(), hitR) -> { dragMode = 2; lastX = docX; lastY = docY; return true }
                     hitCircle(docX, docY, r.centerX(), r.bottom, hitR) -> { dragMode = 3; lastX = docX; lastY = docY; return true }
@@ -933,16 +1105,8 @@ class TiledPdfView(context: Context) : View(context) {
                 when (dragMode) {
                     1 -> { sel.x += dx; sel.y += dy }
                     2 -> sel.w = max(0.08f, sel.w + dx)
-                    3 -> {
-                        val oldH = max(0.02f, sel.h); val newH = max(0.02f, sel.h + dy)
-                        if (sel.type == AnnotationStore.STICKER_TEXT) sel.textSizeNorm = (sel.textSizeNorm * (newH / oldH)).coerceIn(0.010f, 0.14f)
-                        sel.h = newH
-                    }
-                    4 -> {
-                        val oldW = max(0.08f, sel.w); val newW = max(0.08f, sel.w + dx)
-                        if (sel.type == AnnotationStore.STICKER_TEXT) sel.textSizeNorm = (sel.textSizeNorm * (newW / oldW)).coerceIn(0.010f, 0.14f)
-                        sel.w = newW; sel.h = max(0.02f, sel.h + dy)
-                    }
+                    3 -> { val oh = max(0.02f, sel.h); val nh = max(0.02f, sel.h + dy); if (sel.type == AnnotationStore.STICKER_TEXT) sel.textSizeNorm = (sel.textSizeNorm * (nh / oh)).coerceIn(0.010f, 0.14f); sel.h = nh }
+                    4 -> { val ow = max(0.08f, sel.w); val nw = max(0.08f, sel.w + dx); if (sel.type == AnnotationStore.STICKER_TEXT) sel.textSizeNorm = (sel.textSizeNorm * (nw / ow)).coerceIn(0.010f, 0.14f); sel.w = nw; sel.h = max(0.02f, sel.h + dy) }
                 }
                 lastX = docX; lastY = docY; dirty = true; invalidate(); return true
             } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && dragMode != 0) {
@@ -952,50 +1116,35 @@ class TiledPdfView(context: Context) : View(context) {
 
         if (dragLeft) {
             if (action == MotionEvent.ACTION_MOVE) {
-                val dy = e.y - leftLastY; leftLastY = e.y
-                leftThumbY = e.y.coerceIn(70f, max(70f, height - 70f))
+                val dy = e.y - leftLastY; leftLastY = e.y; leftThumbY = e.y.coerceIn(70f, max(70f, height - 70f))
                 val avgH = if (pageCount > 0) totalDocH / pageCount else height.toFloat()
-                scroller.forceFinished(true)
-                scrollY += dy * ((1.5f * avgH * userScale) / max(400f, height.toFloat()))
+                scroller.forceFinished(true); scrollY += dy * ((1.5f * avgH * userScale) / max(400f, height.toFloat()))
                 clampScroll(); reportPage(); invalidate()
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                dragLeft = false; leftThumbY = height * 0.5f; invalidate()
-            }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) { dragLeft = false; leftThumbY = height * 0.5f; invalidate() }
             return true
         }
         if (action == MotionEvent.ACTION_DOWN && pageCount > 0 && currentTool != AnnotationStore.TOOL_CROP && e.x <= 68f) {
-            dragLeft = true; leftLastY = e.y; leftThumbY = e.y.coerceIn(70f, max(70f, height - 70f))
-            scroller.forceFinished(true); invalidate(); return true
+            dragLeft = true; leftLastY = e.y; leftThumbY = e.y.coerceIn(70f, max(70f, height - 70f)); scroller.forceFinished(true); invalidate(); return true
         }
-
         if (dragRight) {
             if (action == MotionEvent.ACTION_MOVE) {
-                val maxY = max(1f, totalDocH * userScale - height + 120f)
-                scroller.forceFinished(true)
-                scrollY = ((e.y - 48f) / max(1f, height - 96f)).coerceIn(0f, 1f) * maxY
+                scroller.forceFinished(true); scrollY = ((e.y - 48f) / max(1f, height - 96f)).coerceIn(0f, 1f) * max(1f, totalDocH * userScale - height + 120f)
                 clampScroll(); reportPage(); invalidate()
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                dragRight = false; showScrollbar(); invalidate()
-            }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) { dragRight = false; showScrollbar(); invalidate() }
             return true
         }
         if (action == MotionEvent.ACTION_DOWN && pageCount > 1 && currentTool != AnnotationStore.TOOL_CROP) {
             val nearThumb = (System.currentTimeMillis() - lastScrollMs < 1800L) && e.x >= width - 95f && abs(e.y - rightThumbY) <= 95f
-            val edgeMove = (currentTool == AnnotationStore.TOOL_MOVE) && e.x >= width - 55f
-            if (nearThumb || edgeMove) {
+            if (nearThumb || (currentTool == AnnotationStore.TOOL_MOVE && e.x >= width - 55f)) {
                 dragRight = true; scroller.forceFinished(true)
-                val maxY = max(1f, totalDocH * userScale - height + 120f)
-                scrollY = ((e.y - 48f) / max(1f, height - 96f)).coerceIn(0f, 1f) * maxY
+                scrollY = ((e.y - 48f) / max(1f, height - 96f)).coerceIn(0f, 1f) * max(1f, totalDocH * userScale - height + 120f)
                 clampScroll(); reportPage(); invalidate(); return true
             }
         }
 
         if (currentTool == AnnotationStore.TOOL_CROP) {
-            if (action == MotionEvent.ACTION_DOWN) {
-                cropStartX = e.x; cropStartY = e.y; cropRect.set(cropStartX, cropStartY, cropStartX, cropStartY); hasCropBox = true; invalidate()
-            } else if (action == MotionEvent.ACTION_MOVE) {
-                cropRect.set(min(cropStartX, e.x), min(cropStartY, e.y), max(cropStartX, e.x), max(cropStartY, e.y)); invalidate()
-            }
+            if (action == MotionEvent.ACTION_DOWN) { cropStartX = e.x; cropStartY = e.y; cropRect.set(cropStartX, cropStartY, cropStartX, cropStartY); hasCropBox = true; invalidate() }
+            else if (action == MotionEvent.ACTION_MOVE) { cropRect.set(min(cropStartX, e.x), min(cropStartY, e.y), max(cropStartX, e.x), max(cropStartY, e.y)); invalidate() }
             return true
         }
 
@@ -1007,8 +1156,7 @@ class TiledPdfView(context: Context) : View(context) {
                 MotionEvent.ACTION_DOWN -> { scroller.forceFinished(true); lastX = e.x; lastY = e.y; tapMoved = 0f; isPanning = true }
                 MotionEvent.ACTION_MOVE -> if (isPanning) {
                     val dx = e.x - lastX; val dy = e.y - lastY; tapMoved += hypot(dx, dy)
-                    scrollX -= dx; scrollY -= dy; lastX = e.x; lastY = e.y
-                    clampScroll(); reportPage(); invalidate()
+                    scrollX -= dx; scrollY -= dy; lastX = e.x; lastY = e.y; clampScroll(); reportPage(); invalidate()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isPanning = false
@@ -1027,8 +1175,7 @@ class TiledPdfView(context: Context) : View(context) {
                     }
                     velocityTracker?.let { vt ->
                         vt.computeCurrentVelocity(1000)
-                        val maxX = max(0f, width * userScale - width); val maxY = max(0f, totalDocH * userScale - height + 120f)
-                        scroller.fling(scrollX.toInt(), scrollY.toInt(), (-vt.xVelocity).toInt(), (-vt.yVelocity).toInt(), 0, maxX.toInt(), 0, maxY.toInt())
+                        scroller.fling(scrollX.toInt(), scrollY.toInt(), (-vt.xVelocity).toInt(), (-vt.yVelocity).toInt(), 0, max(0f, width * userScale - width).toInt(), 0, max(0f, totalDocH * userScale - height + 120f).toInt())
                         vt.recycle()
                     }
                     velocityTracker = null; postInvalidateOnAnimation()
@@ -1041,12 +1188,22 @@ class TiledPdfView(context: Context) : View(context) {
         if (action == MotionEvent.ACTION_DOWN) { smoothX = e.x; smoothY = e.y }
         else { smoothX = smoothX * 0.45f + e.x * 0.55f; smoothY = smoothY * 0.45f + e.y * 0.55f }
         val docX = (scrollX + smoothX) / userScale; val docY = (scrollY + smoothY) / userScale
-        val pIdx = pageIndexAtDocY(docY)
-        val pW = dispW[pIdx]; val pH = dispH[pIdx]
+        val pIdx = pageIndexAtDocY(docY); val pW = dispW[pIdx]; val pH = dispH[pIdx]
         val nx = (docX - pad) / pW; val ny = (docY - pageTop[pIdx]) / pH
 
-        if (currentTool == AnnotationStore.TOOL_ERASER) {
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) eraseAt(pIdx, nx, ny)
+        if (currentTool == AnnotationStore.TOOL_ERASER || currentTool == AnnotationStore.TOOL_PARTIAL_ERASER) {
+            val partial = currentTool == AnnotationStore.TOOL_PARTIAL_ERASER
+            if (action == MotionEvent.ACTION_DOWN) {
+                eraserSnapPage = pIdx; eraserSnap = ArrayList(pageStrokes[pIdx] ?: emptyList()); eraserChanged = false
+                eraseAt(pIdx, nx, ny, partial)
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                eraseAt(pIdx, nx, ny, partial)
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (eraserChanged && eraserSnapPage >= 0 && eraserSnap != null) {
+                    pushHistory(UndoOp(eraserSnapPage, eraserSnap!!, ArrayList(pageStrokes[eraserSnapPage] ?: emptyList())))
+                }
+                eraserSnap = null; eraserSnapPage = -1; eraserChanged = false
+            }
             return true
         }
 
@@ -1057,38 +1214,48 @@ class TiledPdfView(context: Context) : View(context) {
                     tool = currentTool,
                     color = if (currentTool == AnnotationStore.TOOL_HIGHLIGHT) hlColor else inkColor,
                     widthNorm = if (currentTool == AnnotationStore.TOOL_HIGHLIGHT) (hlThickness / pW) else ((penThickness * 2.2f) / pW),
-                    createdAt = System.currentTimeMillis(),
-                    durationMs = laserDurationMs
+                    createdAt = System.currentTimeMillis(), durationMs = laserDurationMs
                 )
-                st.xs.add(nx); st.ys.add(ny); lastWidthFactor = 0.95f; st.ws.add(lastWidthFactor)
+                val pr = e.pressure
+                lastWidthFactor = if (isStylus && pr in 0.05f..0.98f) (0.35f + pr * 1.45f).coerceIn(0.45f, 1.8f) else 0.95f
+                st.xs.add(nx); st.ys.add(ny); st.ws.add(lastWidthFactor)
                 if (currentTool == AnnotationStore.TOOL_RAINBOW) st.segColors.add(rainbowColors[rainbowIdx])
-                activeStroke = st; activeStrokePage = pIdx; lastX = smoothX; lastY = smoothY; lastTouchMs = nowMs
-                invalidate()
+                if (AnnotationStore.isShapeTool(currentTool)) { st.xs.add(nx); st.ys.add(ny); st.ws.add(1f) }
+                activeBeforeSnap = if (currentTool != AnnotationStore.TOOL_LASER) ArrayList(pageStrokes[pIdx] ?: emptyList()) else null
+                activeStroke = st; activeStrokePage = pIdx; lastX = smoothX; lastY = smoothY; lastTouchMs = nowMs; invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
                 val st = activeStroke
                 if (st != null && activeStrokePage == pIdx) {
-                    val dist = hypot(smoothX - lastX, smoothY - lastY)
-                    if (dist >= 3.2f && st.xs.size < 4000) {
-                        val speed = dist / max(1L, nowMs - lastTouchMs)
-                        val targetW = (1.35f - speed * 0.28f).coerceIn(0.50f, 1.35f)
-                        lastWidthFactor = lastWidthFactor * 0.72f + targetW * 0.28f
-                        st.xs.add(nx); st.ys.add(ny); st.ws.add(lastWidthFactor)
-                        if (currentTool == AnnotationStore.TOOL_RAINBOW) {
-                            rainbowDistPx += dist
-                            if (rainbowDistPx >= tenCmPx) { rainbowDistPx -= tenCmPx; rainbowIdx = (rainbowIdx + 1) % rainbowColors.size }
-                            st.segColors.add(rainbowColors[rainbowIdx])
+                    if (AnnotationStore.isShapeTool(st.tool)) {
+                        st.xs[1] = nx; st.ys[1] = ny; invalidate()
+                    } else {
+                        val dist = hypot(smoothX - lastX, smoothY - lastY)
+                        if (dist >= 3.2f && st.xs.size < 4000) {
+                            val pr = e.pressure
+                            val targetW = if (isStylus && pr in 0.05f..0.98f) (0.35f + pr * 1.45f).coerceIn(0.45f, 1.8f)
+                            else (1.35f - (dist / max(1L, nowMs - lastTouchMs)) * 0.28f).coerceIn(0.50f, 1.35f)
+                            lastWidthFactor = lastWidthFactor * 0.72f + targetW * 0.28f
+                            st.xs.add(nx); st.ys.add(ny); st.ws.add(lastWidthFactor)
+                            if (currentTool == AnnotationStore.TOOL_RAINBOW) {
+                                rainbowDistPx += dist
+                                if (rainbowDistPx >= tenCmPx) { rainbowDistPx -= tenCmPx; rainbowIdx = (rainbowIdx + 1) % rainbowColors.size }
+                                st.segColors.add(rainbowColors[rainbowIdx])
+                            }
+                            lastX = smoothX; lastY = smoothY; lastTouchMs = nowMs; invalidate()
                         }
-                        lastX = smoothX; lastY = smoothY; lastTouchMs = nowMs; invalidate()
                     }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val st = activeStroke
                 if (st != null && activeStrokePage >= 0) {
-                    pageStrokes.getOrPut(activeStrokePage) { ArrayList() }.add(st)
-                    if (st.tool != AnnotationStore.TOOL_LASER) { undoStack.add(activeStrokePage); dirty = true }
-                    activeStroke = null; activeStrokePage = -1; invalidate()
+                    val targetPage = activeStrokePage
+                    pageStrokes.getOrPut(targetPage) { ArrayList() }.add(st)
+                    if (st.tool != AnnotationStore.TOOL_LASER && activeBeforeSnap != null) {
+                        pushHistory(UndoOp(targetPage, activeBeforeSnap!!, ArrayList(pageStrokes[targetPage] ?: emptyList())))
+                    }
+                    activeBeforeSnap = null; activeStroke = null; activeStrokePage = -1; invalidate()
                 }
             }
         }

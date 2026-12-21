@@ -40,7 +40,19 @@ class StickerItem(
     var cachedInnerW: Int = 0,
     var cachedColor: Int = 0,
     var cachedTextSize: Float = 0f
+) {
+    fun copyDataOnly(): StickerItem = StickerItem(type, x, y, w, h, data, color, textSizeNorm)
+}
+
+data class SearchHit(val pageIdx: Int, val l: Float, val t: Float, val r: Float, val b: Float)
+data class OutlineItem(val depth: Int, val pageIdx: Int, val title: String)
+data class DocMeta(
+    var lastPage: Int = 1,
+    var extraBlankPages: Int = 0,
+    var blankStyle: Int = AnnotationStore.BLANK_RULED,
+    val bookmarks: HashSet<Int> = HashSet()
 )
+class UndoOp(val pageIdx: Int, val before: ArrayList<Stroke>, val after: ArrayList<Stroke>)
 
 object AnnotationStore {
     const val TOOL_MOVE = 0
@@ -50,17 +62,34 @@ object AnnotationStore {
     const val TOOL_LASER = 4
     const val TOOL_ERASER = 5
     const val TOOL_CROP = 6
+    const val TOOL_PARTIAL_ERASER = 7
+    const val TOOL_LINE = 8
+    const val TOOL_ARROW = 9
+    const val TOOL_RECT = 10
+    const val TOOL_CIRCLE = 11
 
     const val STICKER_IMAGE = 0
     const val STICKER_TEXT = 1
 
+    const val BLANK_PLAIN = 0
+    const val BLANK_RULED = 1
+    const val BLANK_GRID = 2
+
+    fun isShapeTool(tool: Int): Boolean =
+        tool == TOOL_LINE || tool == TOOL_ARROW || tool == TOOL_RECT || tool == TOOL_CIRCLE
+
     private val ioExec = Executors.newSingleThreadExecutor()
 
-    fun serializeStrokes(currentPage: Int, pageStrokes: Map<Int, ArrayList<Stroke>>): ByteArray {
+    fun serializeStrokesV2(meta: DocMeta, pageStrokes: Map<Int, ArrayList<Stroke>>): ByteArray {
         val bos = ByteArrayOutputStream(4096)
         DataOutputStream(bos).use { dos ->
-            dos.writeInt(1)
-            dos.writeInt(currentPage)
+            dos.writeInt(2)
+            dos.writeInt(meta.lastPage)
+            dos.writeInt(meta.extraBlankPages)
+            dos.writeInt(meta.blankStyle)
+            dos.writeInt(meta.bookmarks.size)
+            for (b in meta.bookmarks) dos.writeInt(b)
+
             dos.writeInt(pageStrokes.size)
             for ((pageIdx, list) in pageStrokes) {
                 dos.writeInt(pageIdx)
@@ -126,37 +155,36 @@ object AnnotationStore {
     }
 
     fun saveAsync(annoFile: File, annoBytes: ByteArray, stkFile: File, stkBytes: ByteArray) {
-        ioExec.execute {
-            writeAtomic(annoFile, annoBytes)
-            writeAtomic(stkFile, stkBytes)
-        }
+        ioExec.execute { writeAtomic(annoFile, annoBytes); writeAtomic(stkFile, stkBytes) }
     }
 
     fun saveSync(annoFile: File, annoBytes: ByteArray, stkFile: File, stkBytes: ByteArray) {
-        writeAtomic(annoFile, annoBytes)
-        writeAtomic(stkFile, stkBytes)
+        writeAtomic(annoFile, annoBytes); writeAtomic(stkFile, stkBytes)
     }
 
-    fun loadStrokes(annoFile: File, outMap: HashMap<Int, ArrayList<Stroke>>): Int {
-        if (!annoFile.exists() || annoFile.length() == 0L) return 1
-        var lastPage = 1
+    fun loadStrokesV2(annoFile: File, outMap: HashMap<Int, ArrayList<Stroke>>): DocMeta {
+        val meta = DocMeta()
+        if (!annoFile.exists() || annoFile.length() == 0L) return meta
         try {
             DataInputStream(BufferedInputStream(FileInputStream(annoFile))).use { dis ->
-                if (dis.readInt() != 1) return 1
-                lastPage = dis.readInt()
+                val ver = dis.readInt()
+                if (ver != 1 && ver != 2) return meta
+                meta.lastPage = dis.readInt().coerceAtLeast(1)
+                if (ver == 2) {
+                    meta.extraBlankPages = dis.readInt().coerceIn(0, 500)
+                    meta.blankStyle = dis.readInt().coerceIn(0, 2)
+                    val bCnt = dis.readInt().coerceIn(0, 5000)
+                    for (i in 0 until bCnt) meta.bookmarks.add(dis.readInt())
+                }
                 val pages = dis.readInt()
-                if (pages !in 0..20000) return 1
+                if (pages !in 0..20000) return meta
                 for (p in 0 until pages) {
                     val pageIdx = dis.readInt()
                     val sCount = dis.readInt()
                     if (sCount !in 0..20000) break
                     val list = ArrayList<Stroke>(sCount.coerceAtMost(256))
                     for (s in 0 until sCount) {
-                        val st = Stroke(
-                            tool = dis.readInt(),
-                            color = dis.readInt(),
-                            widthNorm = dis.readFloat()
-                        )
+                        val st = Stroke(dis.readInt(), dis.readInt(), dis.readFloat())
                         val n = dis.readInt()
                         if (n !in 0..100000) break
                         for (i in 0 until n) {
@@ -172,7 +200,7 @@ object AnnotationStore {
                 }
             }
         } catch (_: Throwable) {}
-        return lastPage
+        return meta
     }
 
     fun loadStickers(stkFile: File, outMap: HashMap<Int, ArrayList<StickerItem>>) {
@@ -190,15 +218,9 @@ object AnnotationStore {
                     for (i in 0 until count) {
                         list.add(
                             StickerItem(
-                                type = dis.readInt(),
-                                x = dis.readFloat(),
-                                y = dis.readFloat(),
-                                w = dis.readFloat(),
-                                h = dis.readFloat(),
-                                color = dis.readInt(),
-                                textSizeNorm = dis.readFloat(),
-                                data = dis.readUTF()
-                            )
+                                dis.readInt(), dis.readFloat(), dis.readFloat(),
+                                dis.readFloat(), dis.readFloat(), "", dis.readInt(), dis.readFloat()
+                            ).apply { data = dis.readUTF() }
                         )
                     }
                     outMap[pageIdx] = list
