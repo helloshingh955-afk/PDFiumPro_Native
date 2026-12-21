@@ -15,7 +15,7 @@ class TileEntry(
 
 class TileCachePool(
     val tileSize: Int = 512,
-    val maxTiles: Int = 36,
+    val maxTiles: Int = 44,
     val thumbW: Int = 256,
     val thumbH: Int = 384,
     val maxThumbs: Int = 10
