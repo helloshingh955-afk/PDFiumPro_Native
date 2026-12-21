@@ -56,6 +56,15 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Generate Android Launcher Icons
+        run: |
+          set -euo pipefail
+          test -f app_logo.png
+          python3 -m venv /tmp/iconvenv
+          /tmp/iconvenv/bin/pip install --quiet pillow
+          /tmp/iconvenv/bin/python generate_icons.py
+          ls -la app/src/main/res/mipmap-xxxhdpi/
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 
