@@ -1,0 +1,67 @@
+name: Build PDFiumPro APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download latest PDFium Android arm64
+        run: |
+          set -euo pipefail
+          mkdir -p pdfium_dl app/src/main/jniLibs/arm64-v8a app/src/main/cpp/pdfium/include
+          URL=$(curl -sSfL https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest \
+            | jq -r '.assets[] | select(.name | test("android-arm64\\.tgz$")) | .browser_download_url' \
+            | head -n1)
+          if [ -z "$URL" ]; then
+            echo "ERROR: android-arm64.tgz not found in latest release"
+            curl -sSfL https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest | jq -r '.assets[].name'
+            exit 1
+          fi
+          echo "Downloading: $URL"
+          curl -sSfL "$URL" -o pdfium_dl/pdfium.tgz
+          tar -xzf pdfium_dl/pdfium.tgz -C pdfium_dl
+          SO_PATH=$(find pdfium_dl -name "libpdfium.so" | head -n1)
+          HDR_PATH=$(find pdfium_dl -name "fpdfview.h" | head -n1)
+          test -n "$SO_PATH" && test -n "$HDR_PATH"
+          cp "$SO_PATH" app/src/main/jniLibs/arm64-v8a/libpdfium.so
+          cp -r "$(dirname "$HDR_PATH")"/* app/src/main/cpp/pdfium/include/
+          ls -lh app/src/main/jniLibs/arm64-v8a/libpdfium.so
+
+      - name: Setup Android SDK, NDK & CMake
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            SDKMGR=$(find "$SDK" -name sdkmanager -type f | head -n1)
+          fi
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" "cmake;3.22.1" "ndk;26.3.11579264"
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDFiumPro-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -1,0 +1,9 @@
+*.apk
+*.aab
+.gradle/
+build/
+app/build/
+pdfium_dl/
+local.properties
+app/src/main/jniLibs/
+app/src/main/cpp/pdfium/
