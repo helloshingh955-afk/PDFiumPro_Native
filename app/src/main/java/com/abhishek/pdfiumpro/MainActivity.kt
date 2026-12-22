@@ -11,9 +11,11 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -492,15 +494,46 @@ class MainActivity : Activity() {
         handleIntent(intent)
     }
 
-    // PART2_MARKER
+    // PART2_MARKER — Share (ACTION_SEND) + Open With (ACTION_VIEW) + Image Support
 
     private fun handleIntent(intent: Intent?): Boolean {
-        val uri = intent?.data ?: return false
-        if (intent.action == Intent.ACTION_VIEW) {
+        if (intent == null) return false
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                } ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }
+            else -> null
+        }
+        if (uri != null) {
             importAndOpenUri(uri)
             return true
         }
         return false
+    }
+
+    private fun isImageUri(uri: Uri): Boolean {
+        val mime = try { contentResolver.getType(uri) } catch (_: Throwable) { null }
+        if (mime != null && mime.startsWith("image/", ignoreCase = true)) return true
+        val raw = getRawDisplayName(uri).lowercase(Locale.US)
+        return raw.endsWith(".jpg") || raw.endsWith(".jpeg") || raw.endsWith(".png") ||
+            raw.endsWith(".webp") || raw.endsWith(".bmp")
+    }
+
+    private fun getRawDisplayName(uri: Uri): String {
+        var name = ""
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) name = c.getString(0) ?: ""
+            }
+        } catch (_: Throwable) {}
+        if (name.isEmpty()) name = uri.lastPathSegment ?: ""
+        return name
     }
 
     private fun openInitialPdf() {
@@ -1123,12 +1156,13 @@ class MainActivity : Activity() {
             (if (File(libraryDir, pdfs[i].name + ".anno").exists()) "📝 " else "📄 ") + pdfs[i].name
         }
         val b = AlertDialog.Builder(this).setTitle("📚 Saved PDF Library (${pdfs.size})")
-        if (pdfs.isEmpty()) b.setMessage("Abhi koi PDF saved nahi hai. '+ Import PDF' dabayein.")
+        if (pdfs.isEmpty()) b.setMessage("Abhi koi PDF saved nahi hai. '+ Import PDF / Image' dabayein.")
         else b.setItems(names) { _, which -> openLibraryPdf(pdfs[which]) }
-        b.setPositiveButton("+ Import PDF") { _, _ ->
+        b.setPositiveButton("+ Import PDF / Img") { _, _ ->
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/pdf"
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/pdf", "image/*"))
             }, 101)
         }
         if (pdfs.isNotEmpty()) b.setNeutralButton("Manage") { _, _ -> showManageLibraryDialog(pdfs, names) }
@@ -1176,7 +1210,60 @@ class MainActivity : Activity() {
         }.setNegativeButton("Back", null).show()
     }
 
+    // PDF ya Image dono ko handle karta hai: Image ko high-quality PDF page bana kar TiledPdfView me kholta hai
     private fun importAndOpenUri(uri: Uri) {
+        if (isImageUri(uri)) {
+            Toast.makeText(this, "Image load ho rahi hai (edit & annotate ready)...", Toast.LENGTH_SHORT).show()
+            val fname = getFileNameFromUri(uri)
+            val dest = File(libraryDir, fname)
+            Thread {
+                val tmpImg = File(cacheDir, "share_img_${System.currentTimeMillis()}.tmp")
+                val tmpPdf = File(libraryDir, "$fname.part")
+                var bmp: Bitmap? = null
+                var doc: PdfDocument? = null
+                try {
+                    contentResolver.openInputStream(uri)?.use { ins ->
+                        FileOutputStream(tmpImg).use { fos -> ins.copyTo(fos, 32768); fos.flush() }
+                    } ?: throw Exception("Image read nahi hui")
+
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(tmpImg.absolutePath, bounds)
+                    var sample = 1
+                    val maxDim = 2400
+                    while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+                        sample *= 2
+                    }
+                    bmp = BitmapFactory.decodeFile(
+                        tmpImg.absolutePath,
+                        BitmapFactory.Options().apply { inSampleSize = sample }
+                    ) ?: throw Exception("Image decode nahi hui")
+
+                    doc = PdfDocument()
+                    val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, 1).create()
+                    val page = doc.startPage(pageInfo)
+                    page.canvas.drawColor(Color.WHITE)
+                    page.canvas.drawBitmap(bmp, 0f, 0f, null)
+                    doc.finishPage(page)
+
+                    FileOutputStream(tmpPdf).use { fos -> doc.writeTo(fos); fos.flush() }
+                    if (dest.exists()) dest.delete()
+                    if (!tmpPdf.renameTo(dest)) throw Exception("Save failed")
+
+                    runOnUiThread { if (!isFinishing && !isDestroyed) openLibraryPdf(dest) }
+                } catch (t: Throwable) {
+                    if (tmpPdf.exists()) tmpPdf.delete()
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) Toast.makeText(this, "Image Error: ${t.message}", Toast.LENGTH_LONG).show()
+                    }
+                } finally {
+                    try { doc?.close() } catch (_: Throwable) {}
+                    if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                    if (tmpImg.exists()) tmpImg.delete()
+                }
+            }.start()
+            return
+        }
+
         Toast.makeText(this, "PDF import ho raha hai...", Toast.LENGTH_SHORT).show()
         val fname = getFileNameFromUri(uri)
         val dest = File(libraryDir, fname)
@@ -1209,6 +1296,13 @@ class MainActivity : Activity() {
                 }
             }
         } catch (_: Throwable) {}
+        val dot = name.lastIndexOf('.')
+        if (dot > 0) {
+            val ext = name.substring(dot).lowercase(Locale.US)
+            if (ext in listOf(".jpg", ".jpeg", ".png", ".webp", ".bmp")) {
+                name = name.substring(0, dot) + ".pdf"
+            }
+        }
         if (!name.lowercase(Locale.US).endsWith(".pdf")) name += ".pdf"
         return name.replace(Regex("[^a-zA-Z0-9._\\- ]"), "_")
     }
