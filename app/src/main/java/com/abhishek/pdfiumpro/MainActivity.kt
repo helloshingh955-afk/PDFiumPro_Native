@@ -311,9 +311,8 @@ class MainActivity : Activity() {
             onTap = {
                 pdfView.clearSelection()
                 try {
-                    pdfView.currentTool = AnnotationStore.TOOL_PEN
+                    pdfView.currentTool = AnnotationStore.TOOL_INK
                     pdfView.inkColor = tapeConfig.color
-                    pdfView.penWidthNorm = (tapeConfig.size / 1000f).coerceIn(0.004f, 0.08f)
                 } catch (_: Throwable) {}
                 cropBar.visibility = View.GONE
                 highlightTool(tapeBtn)
@@ -326,9 +325,8 @@ class MainActivity : Activity() {
                     config = tapeConfig,
                     isTapeLockedOpaque = true
                 ) { updated ->
-                    pdfView.currentTool = AnnotationStore.TOOL_PEN
+                    pdfView.currentTool = AnnotationStore.TOOL_INK
                     pdfView.inkColor = updated.color
-                    pdfView.penWidthNorm = (updated.size / 1000f).coerceIn(0.004f, 0.08f)
                     highlightTool(tapeBtn)
                 }
             }
