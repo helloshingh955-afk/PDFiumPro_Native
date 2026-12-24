@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p pdfium_dl app/src/main/jniLibs/arm64-v8a app/src/main/cpp/pdfium/include
-          URL=$(curl -sSfL --max-time 60 --retry 3 https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest \
+          URL=$(curl -sSfL --max-time 60 --retry 3 -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest \
             | jq -r '.assets[] | select(.name | test("android-arm64\\.tgz$")) | .browser_download_url' \
             | head -n1)
           test -n "$URL"
