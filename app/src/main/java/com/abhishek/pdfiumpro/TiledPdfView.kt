@@ -183,7 +183,7 @@ class TiledPdfView(context: Context) : View(context) {
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(d: ScaleGestureDetector): Boolean {
             val old = userScale
-            userScale = (userScale * d.scaleFactor).coerceIn(1.0f, 5.0f)
+            userScale = (userScale * d.scaleFactor).coerceIn(0.5f, 5.0f)
             val ratio = userScale / old
             scrollX = (scrollX + d.focusX) * ratio - d.focusX
             scrollY = (scrollY + d.focusY) * ratio - d.focusY
@@ -870,7 +870,7 @@ class TiledPdfView(context: Context) : View(context) {
     private fun drawStrokesForPage(canvas: Canvas, pIdx: Int, strokes: ArrayList<Stroke>?, activeHere: Stroke?, left: Float, top: Float, pW: Float, pH: Float, now: Long): Boolean {
         var hasLaser = false
         val totalPts = strokes?.sumOf { it.xs.size } ?: 0
-        val useBake = !isCapturingCrop && userScale <= 1.85f && strokes != null && (strokes.size >= 6 || totalPts >= 140)
+        val useBake = false
         if (useBake) {
             val baked = getOrBakePageLayer(pIdx, strokes!!, pW, pH)
             if (baked != null && !baked.isRecycled) {
@@ -1149,7 +1149,24 @@ class TiledPdfView(context: Context) : View(context) {
         }
 
         val isStylus = e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS
-        if (currentTool == AnnotationStore.TOOL_MOVE || (stylusOnlyMode && !isStylus)) {
+        if (stylusOnlyMode && !isStylus && pageCount > 0 && pageTop.isNotEmpty()) {
+            val docX = (scrollX + e.x) / userScale; val docY = (scrollY + e.y) / userScale
+            val pIdx = pageIndexAtDocY(docY); val pW = dispW[pIdx]; val pH = dispH[pIdx]
+            val nx = (docX - pad) / pW; val ny = (docY - pageTop[pIdx]) / pH
+            if (action == MotionEvent.ACTION_DOWN) {
+                eraserSnapPage = pIdx; eraserSnap = ArrayList(pageStrokes[pIdx] ?: emptyList()); eraserChanged = false
+                eraseAt(pIdx, nx, ny, false)
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                eraseAt(pIdx, nx, ny, false)
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (eraserChanged && eraserSnapPage >= 0 && eraserSnap != null) {
+                    pushHistory(UndoOp(eraserSnapPage, eraserSnap!!, ArrayList(pageStrokes[eraserSnapPage] ?: emptyList())))
+                }
+                eraserSnap = null; eraserSnapPage = -1; eraserChanged = false
+            }
+            return true
+        }
+        if (currentTool == AnnotationStore.TOOL_MOVE) {
             if (velocityTracker == null) velocityTracker = VelocityTracker.obtain()
             velocityTracker?.addMovement(e)
             when (action) {
