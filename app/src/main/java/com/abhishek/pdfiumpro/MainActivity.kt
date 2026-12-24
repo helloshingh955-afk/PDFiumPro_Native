@@ -313,9 +313,10 @@ class MainActivity : Activity() {
                 try {
                     pdfView.currentTool = AnnotationStore.TOOL_INK
                     pdfView.inkColor = tapeConfig.color
+                    pdfView.tapeWidthMultiplier = 20f
                 } catch (_: Throwable) {}
                 cropBar.visibility = View.GONE
-                highlightTool(tapeBtn)
+                highlightTool(tapeBtn); pdfView.tapeWidthMultiplier = 20f
             },
             onHold = {
                 MainActivityUiExtensions.showToolConfigPopup(
@@ -327,7 +328,8 @@ class MainActivity : Activity() {
                 ) { updated ->
                     pdfView.currentTool = AnnotationStore.TOOL_INK
                     pdfView.inkColor = updated.color
-                    highlightTool(tapeBtn)
+                    pdfView.tapeWidthMultiplier = 20f
+                    highlightTool(tapeBtn); pdfView.tapeWidthMultiplier = 20f
                 }
             }
         )
@@ -1332,7 +1334,7 @@ class MainActivity : Activity() {
         val uri = data?.data ?: return
         when (requestCode) {
             101 -> importAndOpenUri(uri)
-            102 -> saveAndPasteSticker(uri, cropFirst = false)
+            102 -> saveAndPasteSticker(uri, cropFirst = true)
             106 -> saveAndPasteSticker(uri, cropFirst = true)
             103 -> startExportToUri(uri)
             104 -> startBackupToUri(uri)

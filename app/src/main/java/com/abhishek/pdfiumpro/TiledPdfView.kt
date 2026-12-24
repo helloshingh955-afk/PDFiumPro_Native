@@ -145,6 +145,7 @@ class TiledPdfView(context: Context) : View(context) {
     private var lastX = 0f
     private var lastY = 0f
     private var lastTouchMs = 0L
+    var tapeWidthMultiplier = 1.0f
     private var lastWidthFactor = 1.0f
     private var isPanning = false
     private var multiTouchLock = false
@@ -1235,7 +1236,7 @@ class TiledPdfView(context: Context) : View(context) {
                 )
                 val pr = e.pressure
                 lastWidthFactor = if (isStylus && pr in 0.05f..0.98f) (0.35f + pr * 1.45f).coerceIn(0.45f, 1.8f) else 0.95f
-                st.xs.add(nx); st.ys.add(ny); st.ws.add(lastWidthFactor)
+                st.xs.add(nx); st.ys.add(ny); st.ws.add(lastWidthFactor * tapeWidthMultiplier)
                 if (currentTool == AnnotationStore.TOOL_RAINBOW) st.segColors.add(rainbowColors[rainbowIdx])
                 if (AnnotationStore.isShapeTool(currentTool)) { st.xs.add(nx); st.ys.add(ny); st.ws.add(1f) }
                 activeBeforeSnap = if (currentTool != AnnotationStore.TOOL_LASER) ArrayList(pageStrokes[pIdx] ?: emptyList()) else null
@@ -1253,7 +1254,7 @@ class TiledPdfView(context: Context) : View(context) {
                             val targetW = if (isStylus && pr in 0.05f..0.98f) (0.35f + pr * 1.45f).coerceIn(0.45f, 1.8f)
                             else (1.35f - (dist / max(1L, nowMs - lastTouchMs)) * 0.28f).coerceIn(0.50f, 1.35f)
                             lastWidthFactor = lastWidthFactor * 0.72f + targetW * 0.28f
-                            st.xs.add(nx); st.ys.add(ny); st.ws.add(lastWidthFactor)
+                            st.xs.add(nx); st.ys.add(ny); st.ws.add(lastWidthFactor * tapeWidthMultiplier)
                             if (currentTool == AnnotationStore.TOOL_RAINBOW) {
                                 rainbowDistPx += dist
                                 if (rainbowDistPx >= tenCmPx) { rainbowDistPx -= tenCmPx; rainbowIdx = (rainbowIdx + 1) % rainbowColors.size }
