@@ -123,6 +123,11 @@ class MainActivity : Activity() {
 
     // Image vs PDF mode tracking (for Export prompt)
     private var currentIsImageDoc = false
+    private val tapeConfig = MainActivityUiExtensions.SlotConfig(
+        color = Color.parseColor("#E9DEC3"),
+        size = 24f,
+        wetness = 1.0f
+    )
     private val uiHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -299,18 +304,35 @@ class MainActivity : Activity() {
             showShapePickerDialog()
         }
 
-        // D: Paper Tape button (kagaj texture, covers underneath, writable on top)
-        tapeBtn = makeVecToolBtn("tape") {
-            pdfView.clearSelection()
-            // Uses TOOL_TAPE in AnnotationStore/TiledPdfView if added; fallback toast if not yet wired
-            try {
-                pdfView.currentTool = AnnotationStore.TOOL_HIGHLIGHT
-                pdfView.inkColor = Color.parseColor("#E9DEC3") // Cream paper tape color fallback
-                Toast.makeText(this, "Paper Tape active (opaque texture needs TiledPdfView hook)", Toast.LENGTH_SHORT).show()
-            } catch (_: Throwable) {}
-            cropBar.visibility = View.GONE
-            highlightTool(tapeBtn)
-        }
+        // D: Paper Tape button (100% opaque cream paper tape + 300ms hold popup)
+        tapeBtn = makeVecToolBtn("tape") {}
+        attach300msHold(
+            view = tapeBtn,
+            onTap = {
+                pdfView.clearSelection()
+                try {
+                    pdfView.currentTool = AnnotationStore.TOOL_PEN
+                    pdfView.inkColor = tapeConfig.color
+                    pdfView.penWidthNorm = (tapeConfig.size / 1000f).coerceIn(0.004f, 0.08f)
+                } catch (_: Throwable) {}
+                cropBar.visibility = View.GONE
+                highlightTool(tapeBtn)
+            },
+            onHold = {
+                MainActivityUiExtensions.showToolConfigPopup(
+                    ctx = this,
+                    anchor = tapeBtn,
+                    title = "Paper Tape (100% Opaque)",
+                    config = tapeConfig,
+                    isTapeLockedOpaque = true
+                ) { updated ->
+                    pdfView.currentTool = AnnotationStore.TOOL_PEN
+                    pdfView.inkColor = updated.color
+                    pdfView.penWidthNorm = (updated.size / 1000f).coerceIn(0.004f, 0.08f)
+                    highlightTool(tapeBtn)
+                }
+            }
+        )
 
         // C: Img button — Tap = direct paste, 300ms Hold = open & free-crop with ✓ tick
         imgBtn = makeVecBtn("image", "#0F766E") {}
