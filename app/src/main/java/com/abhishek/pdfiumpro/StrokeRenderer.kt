@@ -132,4 +132,26 @@ object StrokeRenderer {
             canvas.drawPath(tmpPath, inkPaint)
         }
     }
+
+    // D & E: Real paper masking tape texture (opaque cream base + fiber lines)
+    fun drawPaperTape(canvas: Canvas, path: Path, widthPx: Float, basePaint: Paint) {
+        val prevColor = basePaint.color
+        val prevAlpha = basePaint.alpha
+        val prevW = basePaint.strokeWidth
+        val prevCap = basePaint.strokeCap
+        basePaint.strokeCap = Paint.Cap.BUTT
+        basePaint.color = Color.parseColor("#E9DEC3")
+        basePaint.alpha = 255
+        basePaint.strokeWidth = widthPx
+        canvas.drawPath(path, basePaint)
+        basePaint.color = Color.parseColor("#D5C7A6")
+        basePaint.alpha = 180
+        basePaint.strokeWidth = (widthPx * 0.14f).coerceAtLeast(2f)
+        canvas.drawPath(path, basePaint)
+        basePaint.color = prevColor
+        basePaint.alpha = prevAlpha
+        basePaint.strokeWidth = prevW
+        basePaint.strokeCap = prevCap
+    }
+
 }
