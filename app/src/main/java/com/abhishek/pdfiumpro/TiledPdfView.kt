@@ -811,12 +811,12 @@ class TiledPdfView(context: Context) : View(context) {
                 }
             }
 
-            pageStickers[p]?.let { for (st in it) drawSticker(canvas, st, pad, pTop, pW, pH) }
             val activeHere = if (activeStrokePage == p) activeStroke else null
             val list = pageStrokes[p]
             if ((list != null && list.isNotEmpty()) || activeHere != null) {
-                if (drawStrokesForPage(canvas, p, list, activeHere, pad, pTop, pW, pH, nowWall)) hasLaser = true
+                if (drawStrokesForPage(canvas, p, list, activeHere, pad, pTop, pH, nowWall)) hasLaser = true
             }
+            pageStickers[p]?.let { for (st in it) drawSticker(canvas, st, pad, pTop, pW, pH) }
         }
         canvas.restore()
 
@@ -1105,7 +1105,7 @@ class TiledPdfView(context: Context) : View(context) {
                 when (dragMode) {
                     1 -> { sel.x += dx; sel.y += dy }
                     2 -> sel.w = max(0.08f, sel.w + dx)
-                    3 -> { val oh = max(0.02f, sel.h); val nh = max(0.02f, sel.h + dy); if (sel.type == AnnotationStore.STICKER_TEXT) sel.textSizeNorm = (sel.textSizeNorm * (nh / oh)).coerceIn(0.010f, 0.14f); sel.h = nh }
+                    3 -> { val nh = max(0.04f, sel.h + dy); sel.h = nh; if (sel.type == AnnotationStore.STICKER_TEXT) sel.cachedLayout = null }
                     4 -> { val ow = max(0.08f, sel.w); val nw = max(0.08f, sel.w + dx); if (sel.type == AnnotationStore.STICKER_TEXT) sel.textSizeNorm = (sel.textSizeNorm * (nw / ow)).coerceIn(0.010f, 0.14f); sel.w = nw; sel.h = max(0.02f, sel.h + dy) }
                 }
                 lastX = docX; lastY = docY; dirty = true; invalidate(); return true
