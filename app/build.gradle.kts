@@ -12,8 +12,8 @@ android {
         applicationId = "com.abhishek.pdfiumpro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
-        versionName = "3.0-pro"
+        versionCode = 6
+        versionName = "3.1-pro"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
