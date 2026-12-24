@@ -814,7 +814,7 @@ class TiledPdfView(context: Context) : View(context) {
             val activeHere = if (activeStrokePage == p) activeStroke else null
             val list = pageStrokes[p]
             if ((list != null && list.isNotEmpty()) || activeHere != null) {
-                if (drawStrokesForPage(canvas, p, list, activeHere, pad, pTop, pH, nowWall)) hasLaser = true
+                if (drawStrokesForPage(canvas, p, list, activeHere, pad, pTop, pW, pH, nowWall)) hasLaser = true
             }
             pageStickers[p]?.let { for (st in it) drawSticker(canvas, st, pad, pTop, pW, pH) }
         }
