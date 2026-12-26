@@ -1279,4 +1279,10 @@ class TiledPdfView(context: Context) : View(context) {
         }
         return true
     }
+
+    fun trimCache() {
+        try {
+            invalidate()
+        } catch (_: Throwable) {}
+    }
 }
