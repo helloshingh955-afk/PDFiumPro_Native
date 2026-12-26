@@ -1623,7 +1623,7 @@ class MainActivity : Activity() {
             if (crashFile.exists() && crashFile.length() > 0L) sb.append("[JAVA CRASH]\n").append(crashFile.readText().take(5000)).append("\n\n")
             var newTs = prefs.getLong("last_exit_ts", 0L)
             if (Build.VERSION.SDK_INT >= 30) {
-                (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.// disabled on launch: getHistoricalProcessExitReasons(packageName, 0, 5)?.firstOrNull {
+                (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getHistoricalProcessExitReasons(packageName, 0, 5)?.firstOrNull {
                     val r = it.reason
                     r != ApplicationExitInfo.REASON_USER_REQUESTED && r != ApplicationExitInfo.REASON_EXIT_SELF &&
                         r != 11 && r != 15 && r != 16 && it.timestamp > newTs
@@ -1635,8 +1635,7 @@ class MainActivity : Activity() {
             if (sb.isEmpty()) return
             val report = sb.toString(); val saveTs = newTs
             val tv = TextView(this).apply { text = report; textSize = 11f; setPadding(24, 16, 24, 16); setTextIsSelectable(true) }
-            AlertDialog.Builder(this).setTitle("/* suppressed on launch 
-Previous Exit Report").setView(ScrollView(this).apply { addView(tv) })
+            AlertDialog.Builder(this).setTitle("Previous Exit Report").setView(ScrollView(this).apply { addView(tv) })
                 .setPositiveButton("Copy") { _, _ ->
                     (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("ExitReport", report))
                     prefs.edit().putLong("last_exit_ts", saveTs).apply(); crashFile.delete()
@@ -1644,7 +1643,6 @@ Previous Exit Report").setView(ScrollView(this).apply { addView(tv) })
                 .setNegativeButton("Close") { _, _ ->
                     prefs.edit().putLong("last_exit_ts", saveTs).apply(); crashFile.delete()
                 }.show()
- */ android.util.Log.w("PDFiumPro", "Previous Exit Report suppressed on launch")
         } catch (_: Throwable) {}
     }
 }
